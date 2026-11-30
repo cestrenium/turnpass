@@ -1,31 +1,29 @@
 // Package cfsolve provides CGO bindings to the cfsolve Rust VM library.
 //
-// This package links against a static library (libcfsolve_vm.a) built from
-// a pruned version of cfsolve that includes only the VM, deobfuscation,
-// challenge, and js modules. The static library is built by:
+// Architecture (per Go 1.27 + Rust FFI Optimization Guidelines):
 //
-//      python3 scripts/prune_cfsolve.py
+//      Go Application
+//           |
+//      Public Go API (this package)
+//           |
+//      Go FFI Wrapper (cfsolve.go)
+//           |
+//          cgo
+//           |
+//      C-Compatible ABI (cfsolve_vm.h)
+//           |
+//      Rust Static Library (.a)
 //
-// The key function is Analyze, which:
-//  1. Deobfuscates the orchestrator source
-//  2. Extracts the VM class, runner, encoder, and initial program
-//  3. Disassembles the initial VM program using cfsolve's symbolic interpreter
-//  4. Reads the installed options and globals (the piece we can't do in goja)
-//  5. Returns everything as a JSON string
-//
-// This gives us cfsolve's installed::read — the symbolic VM execution that
-// tracks SetProperty effects on _cf_chl_opt and window. This is the piece
-// that was missing: the goja VM couldn't complete the IIFE initialization
-// (browser API stubs returned undefined), so the VM closure variables
-// remained undefined. cfsolve's symbolic interpreter traces the bytecode
-// directly, avoiding the need for browser APIs.
+// FFI design:
+//   - Single coarse-grained call (batch all operations in one FFI crossing)
+//   - Integer error codes translated to Go errors
+//   - Rust-allocated output freed explicitly via cfsolve_free
+//   - catch_unwind on the Rust side for panic safety
+//   - Go wrapper hides all cgo types from consumers
 //
 // To rebuild after a cfsolve update:
 //
 //      python3 scripts/prune_cfsolve.py --commit <latest>
-//
-// Build constraint: this package requires CGO_ENABLED=1 and the static
-// library to be present in cfsolve-vm/. The build tag "cfsolve" must be set.
 //
 //go:build cfsolve
 
@@ -35,8 +33,11 @@ package cfsolve
 #cgo CFLAGS: -I${SRCDIR}/../../cfsolve-vm
 #cgo LDFLAGS: -L${SRCDIR}/../../cfsolve-vm -lcfsolve_vm -lm -ldl -lpthread
 
-#include "cfsolve_vm.h"
 #include <stdlib.h>
+
+// Declare the FFI functions directly to avoid header parsing issues.
+extern const char* cfsolve_analyze(const char* orch_js, const char* opts_json, int* error_code);
+extern void cfsolve_free(char* ptr);
 */
 import "C"
 
@@ -44,6 +45,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"unsafe"
+)
+
+// Error codes matching the C ABI.
+const (
+	errOK            = 0
+	errInvalidInput  = 1
+	errDeobfuscation = 2
+	errParse         = 3
+	errVMNotFound    = 4
+	errInternal      = 5
 )
 
 // AnalysisResult holds the output of cfsolve_analyze.
@@ -67,12 +78,18 @@ type AnalysisResult struct {
 
 // Analyze calls cfsolve's VM analysis on the orchestrator source.
 //
-// orchestratorJS is the raw (obfuscated) orchestrator JavaScript.
-// cfChlOptJSON is a JSON object of _cf_chl_opt values (can be empty).
+// Single coarse-grained FFI call: deobfuscate, extract VM, disassemble,
+// read installed options, extract payload fields — all in one call.
 //
-// Returns the analysis result including installed options, window globals,
-// built globals, and payload template fields.
+// The orchestrator JS (~600KB) is passed as a null-terminated C string.
+// For one-shot execution, this copy is acceptable per the FFI guidelines
+// (Section 7.5: "Keep the API Simple").
 func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error) {
+	if len(orchestratorJS) == 0 {
+		return nil, fmt.Errorf("cfsolve: orchestrator JS is empty")
+	}
+
+	// Allocate C strings (one-shot, acceptable copy per guidelines).
 	cOrch := C.CString(orchestratorJS)
 	defer C.free(unsafe.Pointer(cOrch))
 
@@ -82,24 +99,50 @@ func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error
 		defer C.free(unsafe.Pointer(cOpts))
 	}
 
-	resultPtr := C.cfsolve_analyze(cOrch, cOpts)
-	if resultPtr == nil {
-		return nil, fmt.Errorf("cfsolve_analyze returned null")
-	}
-	defer C.cfsolve_free(resultPtr)
+	// Error code output.
+	var errCode C.int
 
+	// Single FFI crossing: all work happens inside Rust.
+	resultPtr := C.cfsolve_analyze(cOrch, cOpts, &errCode)
+
+	// Translate integer error code to Go error.
+	if errCode != errOK {
+		return nil, translateError(int(errCode))
+	}
+
+	if resultPtr == nil {
+		return nil, fmt.Errorf("cfsolve: internal error (null output)")
+	}
+	// Free the Rust-allocated string after copying to Go.
+	defer C.cfsolve_free((*C.char)(unsafe.Pointer(resultPtr)))
+
+	// Convert C string to Go string.
 	resultJSON := C.GoString(resultPtr)
 
 	var result AnalysisResult
 	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
-		return nil, fmt.Errorf("parsing cfsolve result: %w", err)
-	}
-
-	if result.Error != "" {
-		return &result, fmt.Errorf("cfsolve: %s", result.Error)
+		return nil, fmt.Errorf("cfsolve: parsing result: %w", err)
 	}
 
 	return &result, nil
+}
+
+// translateError converts a C ABI error code to a Go error.
+func translateError(code int) error {
+	switch code {
+	case errInvalidInput:
+		return fmt.Errorf("cfsolve: invalid input")
+	case errDeobfuscation:
+		return fmt.Errorf("cfsolve: deobfuscation failed")
+	case errParse:
+		return fmt.Errorf("cfsolve: parse failed")
+	case errVMNotFound:
+		return fmt.Errorf("cfsolve: VM not found in script")
+	case errInternal:
+		return fmt.Errorf("cfsolve: internal error (panic)")
+	default:
+		return fmt.Errorf("cfsolve: unknown error code %d", code)
+	}
 }
 
 // HasInstalledOptions reports whether the analysis found VM-installed options.

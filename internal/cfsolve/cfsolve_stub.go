@@ -8,6 +8,7 @@ package cfsolve
 
 import "fmt"
 
+// AnalysisResult holds the output of cfsolve_analyze.
 type AnalysisResult struct {
 	Deobfuscated   bool
 	VMFound        bool
@@ -26,6 +27,9 @@ type AnalysisResult struct {
 	Error          string
 }
 
+// Analyze is a stub that returns an error when the cfsolve static library
+// is not available. Build with -tags cfsolve to enable the real CGO
+// implementation.
 func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error) {
 	return nil, fmt.Errorf("cfsolve static library not available (build with -tags cfsolve)")
 }
