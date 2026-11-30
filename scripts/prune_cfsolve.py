@@ -7,7 +7,13 @@ Strips all HTTP/TLS/cookie dependencies (wreq, btls-sys) by replacing
 modules that depend on them with stubs.
 
 Usage:
-    python3 prune_cfsolve.py [--commit HEAD] [--output-dir cfsolve-vm/]
+    python3 prune_cfsolve.py [--commit HEAD] [--target <triple>] [--output-dir cfsolve-vm/]
+
+--target examples:
+    x86_64-unknown-linux-gnu       (native on amd64 runners)
+    aarch64-unknown-linux-gnu      (cross-compile for arm64; requires
+                                    gcc-aarch64-linux-gnu and the
+                                    CARGO_TARGET_<triple>_LINKER env var)
 """
 
 import argparse, os, shutil, subprocess, sys
@@ -303,6 +309,11 @@ def run(cmd, cwd=None, env=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--commit", default="HEAD")
+    parser.add_argument("--target", default=None,
+                        help="Rust target triple (e.g. x86_64-unknown-linux-gnu, "
+                             "aarch64-unknown-linux-gnu). When set, cargo builds for "
+                             "that target and the .a is read from "
+                             "target/<triple>/release/.")
     parser.add_argument("--output-dir", default="cfsolve-vm")
     args = parser.parse_args()
 
@@ -310,8 +321,18 @@ def main():
     if work.exists(): shutil.rmtree(work)
 
     print("1. Cloning cfsolve...")
-    if not run(["git", "clone", "--depth", "1", "https://github.com/chris124567/cfsolve", str(work)]):
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    # Allow building from a specific commit/branch/tag via --commit.
+    # --depth 1 only works with branch/tag names, so for a full hash we
+    # fall back to a full clone + checkout.
+    if args.commit and args.commit != "HEAD":
+        clone_cmd = ["git", "clone", "--no-single-branch"]
+    clone_cmd += ["https://github.com/chris124567/cfsolve", str(work)]
+    if not run(clone_cmd):
         sys.exit(1)
+    if args.commit and args.commit != "HEAD":
+        if not run(["git", "checkout", args.commit], cwd=work):
+            sys.exit(1)
 
     commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()[:12]
     print(f"  Using cfsolve commit: {commit_hash}")
@@ -394,8 +415,13 @@ def main():
     cargo_env = os.environ.copy()
     cargo_env["PATH"] = os.path.expanduser("~/.cargo/bin:") + cargo_env.get("PATH", "")
 
+    build_cmd = ["cargo", "build", "--release", "--lib"]
+    if args.target:
+        build_cmd += ["--target", args.target]
+        print(f"  Target: {args.target}")
+
     result = subprocess.run(
-        ["cargo", "build", "--release", "--lib"],
+        build_cmd,
         cwd=work, env=cargo_env, capture_output=True, text=True
     )
 
@@ -405,9 +431,15 @@ def main():
         sys.exit(1)
 
     print("4. Copying static library and header...")
-    a_files = list((work / "target" / "release").glob("*.a"))
+    # cargo puts the artifact in target/release/ for the native target, and in
+    # target/<triple>/release/ when --target is given.
+    if args.target:
+        release_dir = work / "target" / args.target / "release"
+    else:
+        release_dir = work / "target" / "release"
+    a_files = list(release_dir.glob("*.a"))
     if not a_files:
-        print("  No .a file found!")
+        print(f"  No .a file found in {release_dir}!")
         sys.exit(1)
 
     output_dir = Path(args.output_dir)
