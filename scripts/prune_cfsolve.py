@@ -124,21 +124,56 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Stri
         else { std::ffi::CStr::from_ptr(page_url).to_str().unwrap_or("https://example.com/").to_string() }
     };
     let mut o = Analysis::default();
-    let deobf = deobfuscate::deobfuscate(js.to_owned()).map_err(|e| {
-        o.error = format!("{e:#}"); ERR_DEOBFUSCATION
-    })?;
-    o.deobfuscated = true;
-    let src = Source::try_new(&deobf.text).map_err(|e| {
-        o.error = format!("{e:#}"); ERR_PARSE
-    })?;
     let base = url::Url::parse(&url_str).unwrap_or_else(|_| url::Url::parse("https://example.com/").unwrap());
-    if let Ok(req) = InitialRequest::from_script(src.script(), &base) {
-        o.post_url = req.url.to_string();
-        o.cf_chl = req.cf_chl.clone();
+
+    // Run full deobfuscation (includes encoded_strings pass that resolves b0() calls).
+    let deobf = match deobfuscate::deobfuscate(js.to_owned()) {
+        Ok(d) => d,
+        Err(e) => {
+            o.error = format!("deobfuscate: {e:#}");
+            return serde_json::to_string(&o).map_err(|_| ERR_INTERNAL);
+        }
+    };
+    o.deobfuscated = true;
+    let deobf_text = &deobf.text;
+    // Check if cf-chl is resolved
+    let cf_chl_found = deobf_text.contains("cf-chl");
+    if !cf_chl_found {
+        o.error = format!("cf-chl not in deobfuscated text (len={}, unconverged={:?})",
+            deobf_text.len(), deobf.unconverged);
     }
-    match PreparedSession::try_new(&src, &base) {
+    let src = match Source::try_new(deobf_text) {
+        Ok(s) => s,
+        Err(e) => {
+            o.error = format!("Source::try_new: {e:#}");
+            return serde_json::to_string(&o).map_err(|_| ERR_INTERNAL);
+        }
+    };
+
+    // Try InitialRequest first (finds POST URL and cf-chl token)
+    // Only run if cf-chl was found in the deobfuscated text
+    let mut initial_ok = false;
+    if cf_chl_found {
+        match InitialRequest::from_script(src.script(), &base) {
+            Ok(req) => {
+                o.post_url = req.url.to_string();
+                o.cf_chl = req.cf_chl.clone();
+                o.error = String::new(); // Clear error on success
+                initial_ok = true;
+            }
+            Err(e) => {
+                o.error = format!("InitialRequest: {e:#}");
+            }
+        }
+    }
+
+    // Only try PreparedSession if InitialRequest succeeded
+    // (PreparedSession calls InitialRequest internally)
+    if initial_ok {
+        match PreparedSession::try_new(&src, &base) {
         Ok(p) => {
             o.vm_found = true;
+            o.error = String::new();
             let e = p.program().encoder_json();
             o.initial_program = e.initialize_key.to_string();
             o.runner_name = String::new();
@@ -153,6 +188,7 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Stri
         }
         Err(e) => { o.error = format!("{e:#}"); }
     }
+    } // end if initial_ok
     if !o.initial_program.is_empty() {
         if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.initial_program.trim()) {
             if let Ok(m) = src.machine() {
