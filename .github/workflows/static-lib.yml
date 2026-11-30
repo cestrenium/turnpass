@@ -1,0 +1,158 @@
+name: Static Library
+
+# Builds the cfsolve-vm Rust static library (libcfsolve_vm.a) for each
+# supported target and uploads it as a downloadable artifact, so users
+# do not have to install Rust / cmake and compile it themselves.
+#
+# Manual dispatch only. Optionally pass a release_tag to attach the
+# built artifacts to an existing GitHub Release (e.g. v0.2.0).
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfsolve_commit:
+        description: 'cfsolve commit / branch / tag to build from (default: HEAD of chris124567/cfsolve)'
+        required: false
+        default: 'HEAD'
+      release_tag:
+        description: 'Optional: attach the built .a files to this existing release tag (e.g. v0.2.0). Leave empty to only upload build artifacts.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write  # needed to attach files to a GitHub Release when release_tag is set
+
+jobs:
+  build:
+    name: Build cfsolve-vm (${{ matrix.go_style }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: x86_64-unknown-linux-gnu
+            go_style: linux-amd64
+            cross_pkgs: ''
+            linker: ''
+          - rust_target: aarch64-unknown-linux-gnu
+            go_style: linux-arm64
+            cross_pkgs: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+    steps:
+      - name: Checkout dev branch (source code)
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install cross-compiler (${{ matrix.go_style }})
+        if: matrix.cross_pkgs != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.cross_pkgs }}
+
+      - name: Install cmake
+        run: pip install cmake
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ matrix.rust_target }}-${{ hashFiles('scripts/prune_cfsolve.py') }}
+          restore-keys: |
+            cargo-${{ matrix.rust_target }}-
+
+      - name: Resolve cfsolve commit
+        id: cfsolve
+        run: |
+          if [ -n "${{ github.event.inputs.cfsolve_commit }}" ]; then
+            echo "commit=${{ github.event.inputs.cfsolve_commit }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "commit=HEAD" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static library
+        env:
+          # Cross-linker for aarch64 (ignored for x86_64)
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: aarch64-linux-gnu-ar
+          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
+          CXX_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
+          # Make cargo use git CLI for fetching (more reliable in CI)
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          python3 scripts/prune_cfsolve.py \
+            --commit "${{ steps.cfsolve.outputs.commit }}" \
+            --target ${{ matrix.rust_target }} \
+            --output-dir cfsolve-vm
+
+      - name: Verify static library was produced
+        run: |
+          ls -lh cfsolve-vm/
+          test -s cfsolve-vm/libcfsolve_vm.a
+          test -s cfsolve-vm/cfsolve_vm.h
+          test -s cfsolve-vm/BUILD_INFO
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          # Rename .a per target so multiple targets can coexist in one release.
+          cp cfsolve-vm/libcfsolve_vm.a "dist/libcfsolve_vm-${{ matrix.go_style }}.a"
+          cp cfsolve-vm/cfsolve_vm.h   "dist/cfsolve_vm.h"
+          cp cfsolve-vm/BUILD_INFO     "dist/BUILD_INFO-${{ matrix.go_style }}"
+          # Convenience bundle: standard layout (libcfsolve_vm.a + .h + BUILD_INFO).
+          tar -czf "dist/cfsolve-vm-${{ matrix.go_style }}.tar.gz" \
+            -C cfsolve-vm libcfsolve_vm.a cfsolve_vm.h BUILD_INFO
+          # Per-target checksums.
+          (cd dist && sha256sum libcfsolve_vm-${{ matrix.go_style }}.a \
+                                 cfsolve-vm-${{ matrix.go_style }}.tar.gz \
+                > checksums-${{ matrix.go_style }}.txt)
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsolve-vm-${{ matrix.go_style }}
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Attach to release
+    needs: build
+    if: github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Consolidate checksums
+        run: |
+          cat dist/checksums-*.txt > dist/checksums-cfsolve-vm.txt
+          rm -f dist/checksums-linux-*.txt
+          ls -lh dist/
+
+      - name: Attach static library to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          files: |
+            dist/libcfsolve_vm-linux-amd64.a
+            dist/libcfsolve_vm-linux-arm64.a
+            dist/cfsolve_vm.h
+            dist/BUILD_INFO-linux-amd64
+            dist/BUILD_INFO-linux-arm64
+            dist/cfsolve-vm-linux-amd64.tar.gz
+            dist/cfsolve-vm-linux-arm64.tar.gz
+            dist/checksums-cfsolve-vm.txt
