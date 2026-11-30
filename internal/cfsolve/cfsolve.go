@@ -36,7 +36,7 @@ package cfsolve
 #include <stdlib.h>
 
 // Declare the FFI functions directly to avoid header parsing issues.
-extern const char* cfsolve_analyze(const char* orch_js, const char* opts_json, int* error_code);
+extern const char* cfsolve_analyze(const char* orch_js, const char* page_url, int* error_code);
 extern void cfsolve_free(char* ptr);
 */
 import "C"
@@ -84,7 +84,7 @@ type AnalysisResult struct {
 // The orchestrator JS (~600KB) is passed as a null-terminated C string.
 // For one-shot execution, this copy is acceptable per the FFI guidelines
 // (Section 7.5: "Keep the API Simple").
-func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error) {
+func Analyze(orchestratorJS string, pageURL string) (*AnalysisResult, error) {
 	if len(orchestratorJS) == 0 {
 		return nil, fmt.Errorf("cfsolve: orchestrator JS is empty")
 	}
@@ -93,17 +93,17 @@ func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error
 	cOrch := C.CString(orchestratorJS)
 	defer C.free(unsafe.Pointer(cOrch))
 
-	var cOpts *C.char
-	if cfChlOptJSON != "" {
-		cOpts = C.CString(cfChlOptJSON)
-		defer C.free(unsafe.Pointer(cOpts))
+	var cPageURL *C.char
+	if pageURL != "" {
+		cPageURL = C.CString(pageURL)
+		defer C.free(unsafe.Pointer(cPageURL))
 	}
 
 	// Error code output.
 	var errCode C.int
 
 	// Single FFI crossing: all work happens inside Rust.
-	resultPtr := C.cfsolve_analyze(cOrch, cOpts, &errCode)
+	resultPtr := C.cfsolve_analyze(cOrch, cPageURL, &errCode)
 
 	// Translate integer error code to Go error.
 	if errCode != errOK {

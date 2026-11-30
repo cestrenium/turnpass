@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cestrenium/turnpass/internal/browserprofile"
+	"github.com/cestrenium/turnpass/internal/cfsolve"
 	"github.com/cestrenium/turnpass/internal/codec"
 	tperr "github.com/cestrenium/turnpass/internal/errors"
 	"github.com/cestrenium/turnpass/internal/extraparams"
@@ -321,6 +322,84 @@ func (s *Solver) clearFrom(ctx context.Context, pageURL string, opts Options, fe
 	// Attempt orchestrator POST if we have all required pieces.
 	if orchResult.InitialRequest != nil && orchResult.EncoderParams != nil {
 		sink.Progress("attempting orchestrator POST")
+
+		// Try the cfsolve static library first (if available).
+		// This uses cfsolve's native VM interpreter for installed::read.
+		sink.Progress("calling cfsolve static library")
+		cfResult, cfErr := cfsolve.Analyze(orchResult.OrchestratorScript, orchResult.PageURL)
+		if cfErr != nil {
+			sink.Progress(fmt.Sprintf("cfsolve error: %v", cfErr))
+		} else if cfResult == nil {
+			sink.Progress("cfsolve returned nil result")
+		} else {
+			sink.Progress(fmt.Sprintf("cfsolve: vm_found=%v deobfuscated=%v installed_options=%v window_globals=%v built=%v error=%q",
+				cfResult.VMFound, cfResult.Deobfuscated,
+				cfResult.HasInstalledOptions(), cfResult.HasWindowGlobals(), cfResult.HasBuiltGlobals(),
+				cfResult.Error))
+			if cfResult.VMFound {
+				sink.Progress(fmt.Sprintf("cfsolve: alphabet=%q modulus=%dchars secret=%dchars initial_program=%dchars",
+					cfResult.Alphabet, len(cfResult.Modulus), len(cfResult.Secret), len(cfResult.InitialProgram)))
+			}
+			sink.Progress(fmt.Sprintf("cfsolve: VM found, installed options: %v, window globals: %v, built: %v",
+				cfResult.HasInstalledOptions(), cfResult.HasWindowGlobals(), cfResult.HasBuiltGlobals()))
+
+			// If cfsolve found installed options, use them for the payload template.
+			if cfResult.HasInstalledOptions() {
+				sink.Progress(fmt.Sprintf("cfsolve: installed options: %s", string(cfResult.Options)[:min(200, len(string(cfResult.Options)))]))
+
+				// Build the payload from cfsolve's installed options + payload fields.
+				// Merge cfsolve's options with the HTML values.
+				cfsolveOpts := make(map[string]interface{})
+				if err := json.Unmarshal(cfResult.Options, &cfsolveOpts); err == nil {
+					// Also merge window globals
+					if cfResult.HasWindowGlobals() {
+						var winGlobals map[string]interface{}
+						if err := json.Unmarshal(cfResult.Window, &winGlobals); err == nil {
+							for k, v := range winGlobals {
+								cfsolveOpts["__window_"+k] = v
+							}
+						}
+					}
+
+					// Build payload JSON from installed options
+					payloadJSON, _ := json.Marshal(cfsolveOpts)
+					sink.Progress(fmt.Sprintf("cfsolve payload: %d bytes JSON", len(payloadJSON)))
+
+					// Encode with our Go codec using the captured secret
+					if orchResult.EncoderParams.Secret != [16]byte{} {
+						codecObj, err := codec.NewCodec(
+							orchResult.EncoderParams.Alphabet,
+							orchResult.EncoderParams.Modulus,
+							orchResult.EncoderParams.Secret,
+						)
+						if err != nil {
+							sink.Progress(fmt.Sprintf("warning: cfsolve codec error: %v", err))
+						} else {
+							encoded, err := codecObj.Encode(payloadJSON)
+							if err != nil {
+								sink.Progress(fmt.Sprintf("warning: cfsolve encode error: %v", err))
+							} else {
+								sink.Progress(fmt.Sprintf("cfsolve-encoded payload: %d chars", len(encoded)))
+								postResult, err := PostChallenge(ctx, client, orchResult.InitialRequest,
+									orchResult.PageURL, encoded, StageOrchestrator, sink)
+								if err != nil {
+									sink.Progress(fmt.Sprintf("warning: cfsolve POST failed: %v", err))
+								} else {
+									sink.Progress(fmt.Sprintf("cfsolve POST result: status=%d, program=%d bytes",
+										postResult.Status, len(postResult.Program)))
+									if len(postResult.Program) > 0 {
+										sink.Artifact("orchestrator-response-program.bin", postResult.Program)
+									}
+									if postResult.Status == 200 {
+										sink.Progress("cfsolve POST succeeded with HTTP 200!")
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 
 		// Try the goja-based encoder first (produces correct payload
 		// structure with the real VM-computed key transform).

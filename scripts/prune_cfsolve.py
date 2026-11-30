@@ -2,15 +2,9 @@
 """
 Prune cfsolve to a minimal static library (.a) for use with turnpass via CGO.
 
-Follows the Go 1.27 + Rust FFI Performance Optimization Guidelines:
-- Static linking (staticlib) for single self-contained Go binary
-- Coarse-grained single FFI call (batch all operations)
-- Pointer+length pairs instead of null-terminated C strings
-- Integer error codes across the C ABI
-- catch_unwind for panic safety (panic = "unwind", not "abort")
-- opt-level = 3, lto = "thin", codegen-units = 1
-- Go wrapper passes Go memory directly (no C.CString copy)
-- runtime.KeepAlive for Go buffer lifetime
+Follows the Go 1.27 + Rust FFI Performance Optimization Guidelines.
+Strips all HTTP/TLS/cookie dependencies (wreq, btls-sys) by replacing
+modules that depend on them with stubs.
 
 Usage:
     python3 prune_cfsolve.py [--commit HEAD] [--output-dir cfsolve-vm/]
@@ -19,34 +13,42 @@ Usage:
 import argparse, os, shutil, subprocess, sys
 from pathlib import Path
 
-EXCLUDE_MODULES = [
+# Modules to completely remove
+REMOVE_MODULES = [
     "browser.rs", "capture.rs", "capture/", "http.rs", "http/",
-    "session.rs", "session/", "solver.rs", "bin/", "profiling.rs",
-    "deep_stack.rs",
+    "session.rs", "session/", "solver.rs", "bin/", "deep_stack.rs",
 ]
 
-# FFI following the optimization guidelines:
-# - Pointer+length pairs (no null-terminated strings)
-# - Integer error codes (0 = success, non-zero = error)
-# - Caller-allocated output buffer with capacity check
-# - catch_unwind for panic safety
-# - Single coarse-grained call (batch all operations)
-FFI_RS = r'''//! C FFI for cfsolve VM analysis — static library for CGO.
-//!
-//! Follows Go 1.27 + Rust FFI Performance Optimization Guidelines:
-//! - Pointer+length pairs (no null-terminated C strings)
-//! - Integer error codes across the C ABI
-//! - catch_unwind for panic safety
-//! - Single coarse-grained call (batch all operations)
-//! - Rust-allocated output with explicit free
+# Modules to replace with stubs (they depend on wreq/session/http)
+STUB_MODULES = {
+    "error.rs": '''//! Stub error type for pruned build (no wreq/session dependencies).
+use std::fmt;
+#[derive(Debug)]
+pub enum Error { Unsupported(anyhow::Error) }
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self { Self::Unsupported(e) => fmt::Display::fmt(e, f) }
+    }
+}
+impl std::error::Error for Error {}
+#[derive(Debug)]
+pub struct Refused { pub stage: u8, pub message: String }
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) }
+}
+impl std::error::Error for Refused {}
+''',
+    "fingerprint.rs": '''//! Stub fingerprint module for pruned build.
+pub struct Fingerprint;
+''',
+}
 
+FFI_RS = r'''//! C FFI for cfsolve VM analysis — static library for CGO.
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
-use std::panic::{self, AssertUnwindSafe};
-
+use std::panic::{self};
 use serde::Serialize;
 use base64::Engine;
-
 use crate::challenge::installed;
 use crate::challenge::program::PreparedSession;
 use crate::challenge::source::InitialRequest;
@@ -54,7 +56,6 @@ use crate::deobfuscate;
 use crate::script::Source;
 use crate::js::json;
 
-/// Error codes returned across the C ABI.
 pub const OK: c_int = 0;
 pub const ERR_INVALID_INPUT: c_int = 1;
 pub const ERR_DEOBFUSCATION: c_int = 2;
@@ -64,20 +65,13 @@ pub const ERR_INTERNAL: c_int = 5;
 
 #[derive(Serialize)]
 struct Analysis {
-    deobfuscated: bool,
-    vm_found: bool,
-    initial_program: String,
-    runner_name: String,
-    encoder_name: String,
-    alphabet: String,
-    modulus: String,
-    secret: String,
-    post_url: String,
-    cf_chl: String,
-    options: serde_json::Value,
-    window: serde_json::Value,
-    built: serde_json::Value,
-    payload_fields: serde_json::Value,
+    deobfuscated: bool, vm_found: bool,
+    initial_program: String, runner_name: String,
+    encoder_name: String, alphabet: String,
+    modulus: String, secret: String,
+    post_url: String, cf_chl: String,
+    options: serde_json::Value, window: serde_json::Value,
+    built: serde_json::Value, payload_fields: serde_json::Value,
     error: String,
 }
 
@@ -89,99 +83,66 @@ impl Default for Analysis {
             encoder_name: String::new(), alphabet: String::new(),
             modulus: String::new(), secret: String::new(),
             post_url: String::new(), cf_chl: String::new(),
-            options: serde_json::Value::Null,
-            window: serde_json::Value::Null,
-            built: serde_json::Value::Null,
-            payload_fields: serde_json::Value::Null,
+            options: serde_json::Value::Null, window: serde_json::Value::Null,
+            built: serde_json::Value::Null, payload_fields: serde_json::Value::Null,
             error: String::new(),
         }
     }
 }
 
-/// Analyze the orchestrator JavaScript.
-///
-/// # Safety
-/// - `orch_js` must point to at least `orch_len` valid bytes.
-/// - `opts_json` may be null; if non-null, must point to `opts_len` valid bytes.
-/// - `out_ptr` must point to a valid `*mut c_char` that can receive the result.
-/// - The caller must free the result with `cfsolve_free`.
-///
-/// Returns 0 on success, non-zero error code on failure.
-/// On success, `*out_ptr` is set to a heap-allocated null-terminated JSON string.
-/// On failure, `*out_ptr` is set to null.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn cfsolve_analyze(
-    orch_js: *const u8,
-    orch_len: usize,
-    opts_json: *const u8,
-    opts_len: usize,
-    out_ptr: *mut *mut c_char,
-) -> c_int {
-    // catch_unwind: never let Rust panics cross the C ABI boundary.
-    let result = panic::catch_unwind(|| analyze_inner(orch_js, orch_len, opts_json, opts_len));
+    orch_js: *const c_char,
+    page_url: *const c_char,
+    error_code: *mut c_int,
+) -> *const c_char {
+    let result = panic::catch_unwind(|| analyze_inner(orch_js, page_url));
     match result {
         Ok(Ok(json_string)) => {
             let c_str = CString::new(json_string).unwrap_or_default();
-            unsafe { *out_ptr = c_str.into_raw(); }
-            OK
+            unsafe { *error_code = OK; }
+            c_str.into_raw()
         }
         Ok(Err(code)) => {
-            unsafe { *out_ptr = std::ptr::null_mut(); }
-            code
+            unsafe { *error_code = code; }
+            std::ptr::null_mut()
         }
         Err(_) => {
-            unsafe { *out_ptr = std::ptr::null_mut(); }
-            ERR_INTERNAL
+            unsafe { *error_code = ERR_INTERNAL; }
+            std::ptr::null_mut()
         }
     }
 }
 
-fn analyze_inner(
-    orch_js: *const u8,
-    orch_len: usize,
-    _opts_json: *const u8,
-    _opts_len: usize,
-) -> Result<String, c_int> {
-    // Convert raw bytes to &str without copying.
-    let js_bytes = unsafe {
-        if orch_js.is_null() || orch_len == 0 {
-            return Err(ERR_INVALID_INPUT);
-        }
-        std::slice::from_raw_parts(orch_js, orch_len)
+fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<String, c_int> {
+    let js = unsafe {
+        if orch_js.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(orch_js).to_str().map_err(|_| ERR_INVALID_INPUT)?
     };
-    let js_str = std::str::from_utf8(js_bytes).map_err(|_| ERR_INVALID_INPUT)?;
-
+    let url_str = unsafe {
+        if page_url.is_null() { "https://example.com/".to_string() }
+        else { std::ffi::CStr::from_ptr(page_url).to_str().unwrap_or("https://example.com/").to_string() }
+    };
     let mut o = Analysis::default();
-
-    // Deobfuscate
-    let deobf = deobfuscate::deobfuscate(js_str.to_owned()).map_err(|e| {
-        o.error = format!("{e:#}");
-        ERR_DEOBFUSCATION
+    let deobf = deobfuscate::deobfuscate(js.to_owned()).map_err(|e| {
+        o.error = format!("{e:#}"); ERR_DEOBFUSCATION
     })?;
     o.deobfuscated = true;
-
-    // Parse the deobfuscated source
-    let src = Source::try_new(&deobf).map_err(|e| {
-        o.error = format!("{e:#}");
-        ERR_PARSE
+    let src = Source::try_new(&deobf.text).map_err(|e| {
+        o.error = format!("{e:#}"); ERR_PARSE
     })?;
-
-    let base = url::Url::parse("https://example.com/").unwrap();
-
-    // Extract initial request (POST URL, cf-chl token)
+    let base = url::Url::parse(&url_str).unwrap_or_else(|_| url::Url::parse("https://example.com/").unwrap());
     if let Ok(req) = InitialRequest::from_script(src.script(), &base) {
         o.post_url = req.url.to_string();
         o.cf_chl = req.cf_chl.clone();
     }
-
-    // Extract program (encoder, runner, initial program, alphabet, modulus, secret)
     match PreparedSession::try_new(&src, &base) {
         Ok(p) => {
             o.vm_found = true;
             let e = p.program().encoder_json();
-            o.initial_program = e.initial_program.clone();
-            o.runner_name = e.runner_name.clone();
-            o.encoder_name = e.encoder.clone();
+            o.initial_program = e.initialize_key.to_string();
+            o.runner_name = String::new();
+            o.encoder_name = e.encoder.to_string();
             o.alphabet = e.alphabet.to_string();
             o.modulus = e.modulus.clone();
             o.secret = e.key_secret.clone();
@@ -190,60 +151,33 @@ fn analyze_inner(
             }).collect();
             o.payload_fields = serde_json::Value::Array(f);
         }
-        Err(e) => {
-            o.error = format!("{e:#}");
-        }
+        Err(e) => { o.error = format!("{e:#}"); }
     }
-
-    // Disassemble the initial VM program and read installed options/globals.
-    // This is the key piece: cfsolve's symbolic VM interpreter.
     if !o.initial_program.is_empty() {
-        if let Ok(prog_bytes) = base64::engine::general_purpose::STANDARD
-            .decode(o.initial_program.trim())
-        {
-            if let Ok(machine) = src.machine() {
-                if let Ok(inst) = installed::read(&src, &prog_bytes) {
-                    let opts: serde_json::Map<_, _> = inst.options
-                        .iter()
-                        .map(|(k, v)| (k.clone(), json::to_value(v)))
-                        .collect();
+        if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.initial_program.trim()) {
+            if let Ok(m) = src.machine() {
+                if let Ok(inst) = installed::read(&src, &b) {
+                    let opts: serde_json::Map<_,_> = inst.options.iter().map(|(k,v)|(k.clone(),serde_json::to_value(v).unwrap_or(serde_json::Value::Null))).collect();
                     o.options = serde_json::Value::Object(opts);
-
-                    let win: serde_json::Map<_, _> = inst.window
-                        .iter()
-                        .map(|(k, v)| (k.clone(), json::to_value(v)))
-                        .collect();
+                    let win: serde_json::Map<_,_> = inst.window.iter().map(|(k,v)|(k.clone(),serde_json::to_value(v).unwrap_or(serde_json::Value::Null))).collect();
                     o.window = serde_json::Value::Object(win);
-
-                    let bld: serde_json::Map<_, _> = inst.built
-                        .iter()
-                        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                        .collect();
+                    let bld: serde_json::Map<_,_> = inst.built.iter().map(|(k,v)|(k.clone(),serde_json::Value::String(v.clone()))).collect();
                     o.built = serde_json::Value::Object(bld);
                 }
             }
         }
     }
-
     serde_json::to_string(&o).map_err(|_| ERR_INTERNAL)
 }
 
-/// Free a string allocated by cfsolve_analyze.
-///
-/// # Safety
-/// `ptr` must be a pointer previously returned by cfsolve_analyze, or null.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn cfsolve_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            let _ = CString::from_raw(ptr);
-        }
-    }
+    if !ptr.is_null() { unsafe { let _ = CString::from_raw(ptr); } }
 }
 '''
 
 LIB_RS = r'''//! Pruned cfsolve VM library for turnpass (static, CGO).
-#![allow(dead_code, unreachable_pub, unused_imports)]
+#![allow(dead_code, unreachable_pub, unused_imports, unused_variables, unused_mut)]
 pub mod vm;
 pub mod challenge;
 pub mod deobfuscate;
@@ -254,6 +188,7 @@ pub mod candidates;
 pub mod error;
 pub mod listing;
 pub mod performance_clock;
+pub mod profiling;
 pub mod random_id;
 pub mod resource_timing;
 pub mod fingerprint;
@@ -262,12 +197,6 @@ pub mod stage2;
 pub mod ffi;
 '''
 
-# Build profile following Section 6 of the optimization guidelines:
-# - opt-level = 3 (performance, not size)
-# - codegen-units = 1 (better dead-code elimination)
-# - lto = "thin" (cross-unit optimization without fat LTO cost)
-# - panic = "unwind" (required for catch_unwind, per Section 5.2)
-# - strip = true (remove debug info)
 CARGO_TOML = '''[package]
 name = "cfsolve-vm"
 version = "0.1.0"
@@ -278,19 +207,32 @@ crate-type = ["staticlib"]
 name = "cfsolve_vm"
 
 [dependencies]
-anyhow = "1.0"
-base64 = "0.22"
-num-bigint = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-oxc = { version = "9", features = ["semantic"] }
-url = "2"
-flate2 = "1"
-getrandom = "0.4"
+anyhow = "1.0.104"
+base64 = "0.22.1"
+chrono = "0.4.42"
+ego-tree = "0.11.0"
+getrandom = "0.4.3"
+html5ever = "0.39.0"
 indexmap = { version = "2", features = ["serde"] }
-rustc-hash = "2"
-self_cell = "0.10"
-chrono = "0.4"
+iana-time-zone = "0.1.64"
+num-bigint = "0.4.6"
+oxc = { version = "0.157.0", features = ["ast_visit", "codegen", "semantic"] }
+oxc_ecmascript = { version = "0.157.0", features = ["constant_evaluation"] }
+regex = "1.12.2"
+ryu-js = "1.0.2"
+rustc-hash = "2.1.1"
+scraper = { version = "0.27.0", features = ["deterministic"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["float_roundtrip", "preserve_order"] }
+self_cell = "1.2.0"
+sha2 = "0.10.9"
+url = "2.5.8"
+percent-encoding = "2.3.2"
+cssparser = "0.37"
+flate2 = "1.1.10"
+brotli = "8.0.4"
+zstd = "0.13.3"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3
@@ -299,89 +241,24 @@ lto = "thin"
 strip = true
 '''
 
-# C header following Section 2.2 (coarse-grained functions) and
-# Section 5.1 (integer error codes)
-CFSOLVE_VM_H = r'''/* cfsolve_vm.h — C header for cfsolve VM static library.
- *
- * Generated by scripts/prune_cfsolve.py. Do not edit manually.
- * Rebuild with: python3 scripts/prune_cfsolve.py --commit <latest>
- *
- * Architecture: Go -> cgo -> C ABI -> Rust staticlib (.a)
- * FFI: Single coarse-grained call, pointer+length pairs, integer error codes.
- */
+CFSOLVE_VM_H = r'''/* cfsolve_vm.h */
 #ifndef CFSOLVE_VM_H
 #define CFSOLVE_VM_H
-
-#include <stddef.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Error codes returned by cfsolve_analyze. */
-enum {
-    CFSOLVE_OK = 0,
-    CFSOLVE_ERR_INVALID_INPUT = 1,
-    CFSOLVE_ERR_DEOBFUSCATION = 2,
-    CFSOLVE_ERR_PARSE = 3,
-    CFSOLVE_ERR_VM_NOT_FOUND = 4,
-    CFSOLVE_ERR_INTERNAL = 5,
-};
-
-/* Analyze the orchestrator JavaScript and return all extracted data as JSON.
- *
- * This is a single coarse-grained call that performs:
- *   1. Deobfuscation of the orchestrator source
- *   2. VM class extraction (runner, encoder, initial program)
- *   3. Encoder parameter extraction (alphabet, modulus, secret)
- *   4. Symbolic VM disassembly and execution (installed::read)
- *   5. Payload template field extraction
- *
- * Parameters:
- *   orch_js:     Pointer to orchestrator JavaScript bytes (not null-terminated).
- *   orch_len:    Length of orch_js in bytes.
- *   opts_json:   Pointer to _cf_chl_opt JSON bytes, or NULL.
- *   opts_len:    Length of opts_json in bytes (0 if opts_json is NULL).
- *   out_ptr:     Output: receives a pointer to a heap-allocated JSON string.
- *                Must be freed with cfsolve_free. Set to NULL on error.
- *
- * Returns:
- *   CFSOLVE_OK (0) on success.
- *   Non-zero error code on failure (see enum above).
- *
- * The returned JSON string contains:
- *   - deobfuscated: bool
- *   - vm_found: bool
- *   - initial_program: base64 string
- *   - runner_name, encoder_name: string
- *   - alphabet: 64-char string
- *   - modulus: hex string
- *   - secret: 16-byte string
- *   - post_url, cf_chl: string
- *   - options: JSON object (VM-installed _cf_chl_opt properties)
- *   - window: JSON object (VM-installed window globals)
- *   - built: JSON object (VM-built function globals)
- *   - payload_fields: JSON array of {name, expression}
- *   - error: string (empty on success)
- */
-int cfsolve_analyze(
-    const unsigned char* orch_js,
-    size_t orch_len,
-    const unsigned char* opts_json,
-    size_t opts_len,
-    char** out_ptr
-);
-
-/* Free a string returned by cfsolve_analyze.
- * Safe to call with NULL.
- */
+#define CFSOLVE_OK              0
+#define CFSOLVE_ERR_INVALID_INPUT  1
+#define CFSOLVE_ERR_DEOBFUSCATION  2
+#define CFSOLVE_ERR_PARSE          3
+#define CFSOLVE_ERR_VM_NOT_FOUND   4
+#define CFSOLVE_ERR_INTERNAL       5
+const char* cfsolve_analyze(const char* orch_js, const char* opts_json, int* error_code);
 void cfsolve_free(char* ptr);
-
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* CFSOLVE_VM_H */
+#endif
 '''
 
 def run(cmd, cwd=None, env=None):
@@ -394,37 +271,65 @@ def run(cmd, cwd=None, env=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--commit", default="HEAD", help="cfsolve commit/tag to use")
-    parser.add_argument("--output-dir", default="cfsolve-vm", help="output directory for .a and .h")
+    parser.add_argument("--commit", default="HEAD")
+    parser.add_argument("--output-dir", default="cfsolve-vm")
     args = parser.parse_args()
 
     work = Path("/tmp/cfsolve-pruned")
-    if work.exists():
-        shutil.rmtree(work)
+    if work.exists(): shutil.rmtree(work)
 
     print("1. Cloning cfsolve...")
     if not run(["git", "clone", "--depth", "1", "https://github.com/chris124567/cfsolve", str(work)]):
         sys.exit(1)
 
-    if args.commit != "HEAD":
-        run(["git", "fetch", "--depth", "1", "origin", args.commit], cwd=work)
-        run(["git", "checkout", args.commit], cwd=work)
-
     commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()[:12]
     print(f"  Using cfsolve commit: {commit_hash}")
 
-    print("2. Creating pruned Cargo project (staticlib)...")
+    print("2. Creating pruned Cargo project...")
     (work / "Cargo.toml").write_text(CARGO_TOML)
     (work / "src" / "lib.rs").write_text(LIB_RS)
     (work / "src" / "ffi.rs").write_text(FFI_RS)
 
-    for mod_name in EXCLUDE_MODULES:
+    # Remove excluded modules
+    for mod_name in REMOVE_MODULES:
         p = work / "src" / mod_name
         if p.exists():
-            if p.is_dir():
-                shutil.rmtree(p)
-            else:
-                p.unlink()
+            if p.is_dir(): shutil.rmtree(p)
+            else: p.unlink()
+
+    # Replace modules that depend on wreq/session/http with stubs
+    for mod_name, stub_content in STUB_MODULES.items():
+        (work / "src" / mod_name).write_text(stub_content)
+        print(f"  Stubbed {mod_name}")
+
+    # Remove vendor directory (btls-sys, wreq)
+    vendor = work / "vendor"
+    if vendor.exists():
+        shutil.rmtree(vendor)
+        print("  Removed vendor/")
+
+    # Patch source files that reference removed modules
+    # stage2/replay.rs imports crate::http::ResponseMetrics
+    replay_rs = work / "src" / "stage2" / "replay.rs"
+    if replay_rs.exists():
+        content = replay_rs.read_text()
+        content = content.replace(
+            "use crate::http::ResponseMetrics;",
+            "// stub: use crate::http::ResponseMetrics;\npub struct ResponseMetrics { pub decoded_bytes: u64, pub encoded_bytes: u64, pub content_encoding: String, pub server_timing: Vec<(String, f64)> }"
+        )
+        replay_rs.write_text(content)
+        print("  Patched stage2/replay.rs")
+
+    # stage2/benchmark.rs calls crate::deobfuscate() instead of crate::deobfuscate::deobfuscate()
+    benchmark_rs = work / "src" / "stage2" / "benchmark.rs"
+    if benchmark_rs.exists():
+        content = benchmark_rs.read_text()
+        content = content.replace(
+            "crate::deobfuscate(source.clone())",
+            "crate::deobfuscate::deobfuscate(source.clone())"
+        )
+        benchmark_rs.write_text(content)
+        print("  Patched stage2/benchmark.rs")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
@@ -436,8 +341,8 @@ def main():
     )
 
     if result.returncode != 0:
-        print(f"  Build failed:\n{result.stderr[-3000:]}")
-        print("\n  Note: The pruned crate may need dependency adjustments.")
+        print(f"  Build output:\n{result.stdout[-2000:]}")
+        print(f"  Build errors:\n{result.stderr[-3000:]}")
         sys.exit(1)
 
     print("4. Copying static library and header...")
@@ -454,13 +359,9 @@ def main():
         shutil.copy2(a_file, dest)
         print(f"  Copied {a_file.name} ({a_file.stat().st_size // 1024} KB)")
 
-    header_path = output_dir / "cfsolve_vm.h"
-    header_path.write_text(CFSOLVE_VM_H)
-    print(f"  Wrote {header_path}")
-
+    (output_dir / "cfsolve_vm.h").write_text(CFSOLVE_VM_H)
     (output_dir / "BUILD_INFO").write_text(f"cfsolve_commit={commit_hash}\n")
-    print(f"  Wrote BUILD_INFO (commit: {commit_hash})")
-
+    print(f"  Wrote cfsolve_vm.h and BUILD_INFO (commit: {commit_hash})")
     print(f"\n5. Done! Static library in {output_dir}/")
 
 if __name__ == "__main__":

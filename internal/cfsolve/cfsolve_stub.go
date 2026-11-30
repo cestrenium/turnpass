@@ -30,7 +30,7 @@ type AnalysisResult struct {
 // Analyze is a stub that returns an error when the cfsolve static library
 // is not available. Build with -tags cfsolve to enable the real CGO
 // implementation.
-func Analyze(orchestratorJS string, cfChlOptJSON string) (*AnalysisResult, error) {
+func Analyze(orchestratorJS string, pageURL string) (*AnalysisResult, error) {
 	return nil, fmt.Errorf("cfsolve static library not available (build with -tags cfsolve)")
 }
 
