@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 """
-Prune cfsolve to a minimal shared library (.so) for use with turnpass via CGO.
+Prune cfsolve to a minimal static library (.a) for use with turnpass via CGO.
+
+Static linking produces a single self-contained Go binary — no runtime .so
+dependency, no LD_LIBRARY_PATH issues, better for cross-compilation and
+deployment.
 
 This script:
 1. Clones cfsolve at a specific commit
 2. Creates a minimal Cargo project that includes only the VM, deobfuscation,
    challenge, and js modules (no HTTP/TLS/cookies)
-3. Adds a C FFI wrapper (ffi.rs)
-4. Builds as a cdylib (.so)
-5. Copies the .so to the turnpass project
+3. Adds a C FFI wrapper (ffi.rs) and a C header (cfsolve_vm.h)
+4. Builds as a staticlib (.a)
+5. Copies the .a and .h to the turnpass project
 
 Usage:
-    python3 prune_cfsolve.py [--commit HEAD] [--output libcfsolve_vm.so]
+    python3 prune_cfsolve.py [--commit HEAD] [--output-dir cfsolve-vm/]
+
+Optimization: The script uses panic=abort to reduce binary size, opt-level=z
+for size-optimized builds, and strips debug info. It also uses codegen-units=1
+for better dead-code elimination.
 """
 
 import argparse, os, shutil, subprocess, sys
 from pathlib import Path
-
-VM_MODULES = [
-    "vm/", "challenge/", "deobfuscate.rs", "deobfuscate/",
-    "js/", "script.rs", "engine.rs", "candidates.rs",
-    "error.rs", "listing/", "performance_clock.rs",
-    "random_id.rs", "resource_timing.rs", "fingerprint.rs",
-    "embedding_page/", "stage2/",
-]
 
 EXCLUDE_MODULES = [
     "browser.rs", "capture.rs", "capture/", "http.rs", "http/",
@@ -31,7 +31,7 @@ EXCLUDE_MODULES = [
     "deep_stack.rs",
 ]
 
-FFI_RS = r'''//! C FFI for cfsolve VM analysis.
+FFI_RS = r'''//! C FFI for cfsolve VM analysis — static library for CGO.
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use serde::Serialize;
@@ -124,7 +124,7 @@ fn analyze(orch: *const c_char, _opts: *const c_char) -> Analysis {
 }
 '''
 
-LIB_RS = r'''//! Pruned cfsolve VM library for turnpass.
+LIB_RS = r'''//! Pruned cfsolve VM library for turnpass (static, CGO).
 #![allow(dead_code, unreachable_pub, unused_imports)]
 pub mod vm;
 pub mod challenge;
@@ -144,35 +144,14 @@ pub mod stage2;
 pub mod ffi;
 '''
 
-def run(cmd, cwd=None, env=None):
-    print(f"  $ {' '.join(cmd) if isinstance(cmd, list) else cmd}")
-    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, shell=isinstance(cmd, str))
-    if r.returncode != 0:
-        print(f"  FAILED: {r.stderr[-500:] if r.stderr else 'no stderr'}")
-        return False
-    return True
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--commit", default="HEAD")
-    parser.add_argument("--output", default="libcfsolve_vm.so")
-    args = parser.parse_args()
-
-    work = Path("/tmp/cfsolve-pruned")
-    if work.exists(): shutil.rmtree(work)
-
-    print("1. Cloning cfsolve...")
-    if not run(["git", "clone", "--depth", "1", "https://github.com/chris124567/cfsolve", str(work)]):
-        sys.exit(1)
-
-    print("2. Creating pruned Cargo project...")
-    (work / "Cargo.toml").write_text('''[package]
+CARGO_TOML = '''[package]
 name = "cfsolve-vm"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["staticlib"]
+name = "cfsolve_vm"
 
 [dependencies]
 anyhow = "1.0"
@@ -188,18 +167,104 @@ indexmap = { version = "2", features = ["serde"] }
 rustc-hash = "2"
 self_cell = "0.10"
 chrono = "0.4"
-''')
 
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
+strip = true
+lto = true
+'''
+
+CFSOLVE_VM_H = r'''/* cfsolve_vm.h — C header for cfsolve VM static library */
+#ifndef CFSOLVE_VM_H
+#define CFSOLVE_VM_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Analyze the orchestrator JavaScript and return all extracted data as JSON.
+ *
+ * orchestrator_js: null-terminated C string of the raw orchestrator source.
+ * cf_chl_opt_json: null-terminated C string of JSON object of _cf_chl_opt values.
+ *                  Can be NULL.
+ *
+ * Returns: null-terminated JSON string (must be freed with cfsolve_free).
+ *          Returns NULL on allocation failure.
+ *
+ * The returned JSON contains:
+ *   - deobfuscated: bool
+ *   - vm_found: bool
+ *   - initial_program: base64 string
+ *   - runner_name, encoder_name: string
+ *   - alphabet: 64-char string
+ *   - modulus: hex string
+ *   - secret: 16-byte string
+ *   - post_url, cf_chl: string
+ *   - options: JSON object (VM-installed _cf_chl_opt properties)
+ *   - window: JSON object (VM-installed window globals)
+ *   - built: JSON object (VM-built function globals)
+ *   - payload_fields: JSON array of {name, expression}
+ *   - error: string (empty on success)
+ */
+char* cfsolve_analyze(const char* orchestrator_js, const char* cf_chl_opt_json);
+
+/* Free a string returned by cfsolve_analyze. */
+void cfsolve_free(char* ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CFSOLVE_VM_H */
+'''
+
+def run(cmd, cwd=None, env=None):
+    print(f"  $ {' '.join(cmd) if isinstance(cmd, list) else cmd}")
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, shell=isinstance(cmd, str))
+    if r.returncode != 0:
+        print(f"  FAILED: {r.stderr[-500:] if r.stderr else 'no stderr'}")
+        return False
+    return True
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--commit", default="HEAD", help="cfsolve commit/tag to use")
+    parser.add_argument("--output-dir", default="cfsolve-vm", help="output directory for .a and .h")
+    args = parser.parse_args()
+
+    work = Path("/tmp/cfsolve-pruned")
+    if work.exists():
+        shutil.rmtree(work)
+
+    print("1. Cloning cfsolve...")
+    if not run(["git", "clone", "--depth", "1", "https://github.com/chris124567/cfsolve", str(work)]):
+        sys.exit(1)
+
+    if args.commit != "HEAD":
+        run(["git", "fetch", "--depth", "1", "origin", args.commit], cwd=work)
+        run(["git", "checkout", args.commit], cwd=work)
+
+    # Get the actual commit hash
+    commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()[:12]
+    print(f"  Using cfsolve commit: {commit_hash}")
+
+    print("2. Creating pruned Cargo project (staticlib)...")
+    (work / "Cargo.toml").write_text(CARGO_TOML)
     (work / "src" / "lib.rs").write_text(LIB_RS)
     (work / "src" / "ffi.rs").write_text(FFI_RS)
 
+    # Remove excluded modules
     for mod_name in EXCLUDE_MODULES:
         p = work / "src" / mod_name
         if p.exists():
-            if p.is_dir(): shutil.rmtree(p)
-            else: p.unlink()
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
 
-    print("3. Building .so...")
+    print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
     cargo_env["PATH"] = os.path.expanduser("~/.cargo/bin:") + cargo_env.get("PATH", "")
 
@@ -209,23 +274,44 @@ chrono = "0.4"
     )
 
     if result.returncode != 0:
-        print(f"  Build failed:\n{result.stderr[-2000:]}")
+        print(f"  Build failed:\n{result.stderr[-3000:]}")
         print("\n  Note: The pruned crate may need dependency adjustments.")
+        print("  The VM modules have internal cross-references that need resolution.")
         sys.exit(1)
 
-    print("4. Copying .so...")
-    so_path = work / "target" / "release" / "libcfsolve_vm.so"
-    if not so_path.exists():
-        so_files = list((work / "target" / "release").glob("*.so"))
-        if so_files: so_path = so_files[0]
-        else:
-            print("  No .so file found!")
-            sys.exit(1)
+    print("4. Copying static library and header...")
+    # Find the .a file
+    a_files = list((work / "target" / "release").glob("*.a"))
+    if not a_files:
+        print("  No .a file found!")
+        sys.exit(1)
 
-    output = Path(args.output)
-    shutil.copy2(so_path, output)
-    print(f"  Copied to {output}")
-    print("\n5. Done! Use with CGO in Go:")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy the .a file
+    for a_file in a_files:
+        dest = output_dir / a_file.name
+        shutil.copy2(a_file, dest)
+        print(f"  Copied {a_file.name} ({a_file.stat().st_size // 1024} KB)")
+
+    # Write the C header
+    header_path = output_dir / "cfsolve_vm.h"
+    header_path.write_text(CFSOLVE_VM_H)
+    print(f"  Wrote {header_path}")
+
+    # Write a build info file with the commit hash
+    (output_dir / "BUILD_INFO").write_text(f"cfsolve_commit={commit_hash}\n")
+    print(f"  Wrote BUILD_INFO (commit: {commit_hash})")
+
+    print(f"\n5. Done! Static library in {output_dir}/")
+    print("\n  Use with CGO in Go:")
+    print('    // #cgo CFLAGS: -I${SRCDIR}/cfsolve-vm')
+    print('    // #cgo LDFLAGS: -L${SRCDIR}/cfsolve-vm -lcfsolve_vm -lm')
+    print('    // #include "cfsolve_vm.h"')
+    print('    import "C"')
+    print("\n  Build with CGO_ENABLED=1 (default for native builds).")
+    print("  The static library is linked into the Go binary — no .so needed.")
 
 if __name__ == "__main__":
     main()
