@@ -23,7 +23,7 @@ var (
 	// Matches a function call with a single lowercase letter argument
 	// followed by a .New member access: f(..., "g", e.New, ...)
 	// This identifies the challenge-platform route in the loader script.
-	rxLoaderRoute = regexp.MustCompile(`\(\s*[^,)]*,\s*["']([a-z])["']\s*,\s*\w+\.New\b`)
+	rxLoaderRoute = regexp.MustCompile(`["']([a-z])["']\s*,\s*\w+\.New\b`)
 )
 
 // ParseLoaderScript extracts the build hash and challenge-platform route from

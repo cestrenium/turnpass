@@ -148,8 +148,8 @@ func BuildIframeURL(loaderURL string, route string, params IframeParams) (string
 	if widgetID == "" {
 		widgetID = randomWidgetID()
 	}
-	path := fmt.Sprintf("/cdn-cgi/challenge-platform/h/%s/turnstile/f/av0/rch/%s/%s/%s/%s/%s/new",
-		route, widgetID, params.Sitekey, theme, size, feedback)
+	path := fmt.Sprintf("/cdn-cgi/challenge-platform/h/%s/turnstile/f/av0/rch/%s/%s/%s/%s/new/%s",
+		route, widgetID, params.Sitekey, theme, feedback, size)
 	iframeURL := origin + path + "?" + url.Values{"lang": []string{lang}}.Encode()
 	return iframeURL, nil
 }

@@ -270,8 +270,19 @@ func (s *Solver) orchestrate(ctx context.Context, client *transport.BrowserClien
 			if iframeJS != "" {
 				sink.Progress(fmt.Sprintf("iframe inline JS: %d bytes", len(iframeJS)))
 
-				// Extract the POST URL and cf-chl token from the iframe JS.
-				initReq, err := challenge.ExtractInitialRequest(iframeJS, iframeURL)
+				// Deobfuscate the iframe JS before extraction.
+				sink.Progress("deobfuscating iframe JS")
+				deobfIframeJS, err := deobfuscate.DeobfuscateWithInlining(iframeJS)
+				if err != nil {
+					sink.Progress(fmt.Sprintf("warning: iframe deobfuscation error: %v", err))
+					deobfIframeJS = iframeJS
+				} else {
+					sink.Progress(fmt.Sprintf("iframe deobfuscated: %d -> %d bytes", len(iframeJS), len(deobfIframeJS)))
+					sink.Artifact("iframe.deobfuscated.js", []byte(deobfIframeJS))
+				}
+
+				// Extract the POST URL and cf-chl token from the deobfuscated iframe JS.
+				initReq, err := challenge.ExtractInitialRequest(deobfIframeJS, iframeURL)
 				if err != nil {
 					sink.Progress(fmt.Sprintf("warning: could not extract initial request: %v", err))
 				} else {
@@ -282,7 +293,7 @@ func (s *Solver) orchestrate(ctx context.Context, client *transport.BrowserClien
 
 				// Attempt to parse the iframe JS and find the VM.
 				sink.Progress("attempting VM analysis of iframe JS")
-				vmScript, err := vm.ParseScript(iframeJS)
+				vmScript, err := vm.ParseScript(deobfIframeJS)
 				if err != nil {
 					sink.Progress(fmt.Sprintf("warning: could not parse iframe JS: %v", err))
 				} else {
@@ -307,7 +318,7 @@ func (s *Solver) orchestrate(ctx context.Context, client *transport.BrowserClien
 
 				// Extract encoder parameters (RSA modulus, base64 alphabet, key secret).
 				sink.Progress("extracting encoder parameters from iframe JS")
-				encParams, err := challenge.ExtractEncoderParams(iframeJS)
+				encParams, err := challenge.ExtractEncoderParams(deobfIframeJS)
 				if err != nil {
 					sink.Progress(fmt.Sprintf("warning: could not extract encoder params: %v", err))
 				} else {
