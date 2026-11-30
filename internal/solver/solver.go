@@ -326,7 +326,7 @@ func (s *Solver) clearFrom(ctx context.Context, pageURL string, opts Options, fe
 		// Try the cfsolve static library first (if available).
 		// This uses cfsolve's native VM interpreter for installed::read.
 		sink.Progress("calling cfsolve static library")
-		cfResult, cfErr := cfsolve.Analyze(orchResult.OrchestratorScript, orchResult.PageURL)
+		cfResult, cfErr := cfsolve.Analyze(orchResult.OrchestratorScript, orchResult.PageURL, orchResult.EncoderParams.InitialProgram)
 		if cfErr != nil {
 			sink.Progress(fmt.Sprintf("cfsolve error: %v", cfErr))
 		} else if cfResult == nil {

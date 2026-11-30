@@ -94,9 +94,10 @@ impl Default for Analysis {
 pub extern "C" fn cfsolve_analyze(
     orch_js: *const c_char,
     page_url: *const c_char,
+    initial_program: *const c_char,
     error_code: *mut c_int,
 ) -> *const c_char {
-    let result = panic::catch_unwind(|| analyze_inner(orch_js, page_url));
+    let result = panic::catch_unwind(|| analyze_inner(orch_js, page_url, initial_program));
     match result {
         Ok(Ok(json_string)) => {
             let c_str = CString::new(json_string).unwrap_or_default();
@@ -114,7 +115,7 @@ pub extern "C" fn cfsolve_analyze(
     }
 }
 
-fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<String, c_int> {
+fn analyze_inner(orch_js: *const c_char, page_url: *const c_char, initial_program: *const c_char) -> Result<String, c_int> {
     let js = unsafe {
         if orch_js.is_null() { return Err(ERR_INVALID_INPUT); }
         std::ffi::CStr::from_ptr(orch_js).to_str().map_err(|_| ERR_INVALID_INPUT)?
@@ -126,7 +127,7 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Stri
     let mut o = Analysis::default();
     let base = url::Url::parse(&url_str).unwrap_or_else(|_| url::Url::parse("https://example.com/").unwrap());
 
-    // Run full deobfuscation (includes encoded_strings pass that resolves b0() calls).
+    // Run full deobfuscation.
     let deobf = match deobfuscate::deobfuscate(js.to_owned()) {
         Ok(d) => d,
         Err(e) => {
@@ -136,7 +137,6 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Stri
     };
     o.deobfuscated = true;
     let deobf_text = &deobf.text;
-    // Check if cf-chl is resolved
     let cf_chl_found = deobf_text.contains("cf-chl");
     if !cf_chl_found {
         o.error = format!("cf-chl not in deobfuscated text (len={}, unconverged={:?})",
@@ -150,59 +150,54 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Stri
         }
     };
 
-    // Try InitialRequest first (finds POST URL and cf-chl token)
-    // Only run if cf-chl was found in the deobfuscated text
-    let mut initial_ok = false;
-    if cf_chl_found {
-        match InitialRequest::from_script(src.script(), &base) {
-            Ok(req) => {
-                o.post_url = req.url.to_string();
-                o.cf_chl = req.cf_chl.clone();
-                o.error = String::new(); // Clear error on success
-                initial_ok = true;
+    // Skip InitialRequest and PreparedSession — they use static_value which
+    // can't evaluate lazy-init patterns (Vo||(Vo=`cf-chl`)) that remain
+    // in the deobfuscated text when the memoized_strings pass doesn't converge.
+    //
+    // Instead, directly use the machine + installed::read with the initial
+    // program that the Go side already extracted.
+    let init_prog_str = unsafe {
+        if initial_program.is_null() { String::new() }
+        else { std::ffi::CStr::from_ptr(initial_program).to_str().unwrap_or("").to_string() }
+    };
+
+    if let Ok(machine) = src.machine() {
+        o.vm_found = true;
+
+        // If we have the initial program, disassemble and read installed options
+        if !init_prog_str.is_empty() {
+            if let Ok(prog_bytes) = base64::engine::general_purpose::STANDARD
+                .decode(init_prog_str.trim())
+            {
+                if let Ok(inst) = installed::read(&src, &prog_bytes) {
+                    o.error = String::new();
+
+                    // Extract installed options
+                    let opts: serde_json::Map<_,_> = inst.options.iter()
+                        .map(|(k,v)|(k.clone(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null)))
+                        .collect();
+                    o.options = serde_json::Value::Object(opts);
+
+                    let win: serde_json::Map<_,_> = inst.window.iter()
+                        .map(|(k,v)|(k.clone(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null)))
+                        .collect();
+                    o.window = serde_json::Value::Object(win);
+
+                    let bld: serde_json::Map<_,_> = inst.built.iter()
+                        .map(|(k,v)|(k.clone(), serde_json::Value::String(v.clone())))
+                        .collect();
+                    o.built = serde_json::Value::Object(bld);
+                } else {
+                    o.error = format!("installed::read failed");
+                }
+            } else {
+                o.error = format!("base64 decode of initial program failed");
             }
-            Err(e) => {
-                o.error = format!("InitialRequest: {e:#}");
-            }
+        } else {
+            o.error = format!("VM machine created, no initial program provided");
         }
     }
 
-    // Only try PreparedSession if InitialRequest succeeded
-    // (PreparedSession calls InitialRequest internally)
-    if initial_ok {
-        match PreparedSession::try_new(&src, &base) {
-        Ok(p) => {
-            o.vm_found = true;
-            o.error = String::new();
-            let e = p.program().encoder_json();
-            o.initial_program = e.initialize_key.to_string();
-            o.runner_name = String::new();
-            o.encoder_name = e.encoder.to_string();
-            o.alphabet = e.alphabet.to_string();
-            o.modulus = e.modulus.clone();
-            o.secret = e.key_secret.clone();
-            let f: Vec<_> = e.payload_fields.iter().map(|f| {
-                serde_json::json!({"name": f.name, "expression": f.expression})
-            }).collect();
-            o.payload_fields = serde_json::Value::Array(f);
-        }
-        Err(e) => { o.error = format!("{e:#}"); }
-    }
-    } // end if initial_ok
-    if !o.initial_program.is_empty() {
-        if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.initial_program.trim()) {
-            if let Ok(m) = src.machine() {
-                if let Ok(inst) = installed::read(&src, &b) {
-                    let opts: serde_json::Map<_,_> = inst.options.iter().map(|(k,v)|(k.clone(),serde_json::to_value(v).unwrap_or(serde_json::Value::Null))).collect();
-                    o.options = serde_json::Value::Object(opts);
-                    let win: serde_json::Map<_,_> = inst.window.iter().map(|(k,v)|(k.clone(),serde_json::to_value(v).unwrap_or(serde_json::Value::Null))).collect();
-                    o.window = serde_json::Value::Object(win);
-                    let bld: serde_json::Map<_,_> = inst.built.iter().map(|(k,v)|(k.clone(),serde_json::Value::String(v.clone()))).collect();
-                    o.built = serde_json::Value::Object(bld);
-                }
-            }
-        }
-    }
     serde_json::to_string(&o).map_err(|_| ERR_INTERNAL)
 }
 
@@ -366,6 +361,34 @@ def main():
         )
         benchmark_rs.write_text(content)
         print("  Patched stage2/benchmark.rs")
+
+    # Make deobfuscate_capturing public so the FFI can use it.
+    # This is the key fix: deobfuscate_capturing keeps the deobfuscated AST
+    # (with resolved b0() string calls) instead of re-parsing the printed text.
+    deobf_rs = work / "src" / "deobfuscate.rs"
+    if deobf_rs.exists():
+        content = deobf_rs.read_text()
+        content = content.replace(
+            "pub(crate) use pipeline::{decode, deobfuscate_capturing};",
+            "pub use pipeline::{decode, deobfuscate_capturing};"
+        )
+        deobf_rs.write_text(content)
+        print("  Made deobfuscate_capturing public (re-export)")
+
+    # Also make the functions public in pipeline.rs itself
+    pipeline_rs = work / "src" / "deobfuscate" / "pipeline.rs"
+    if pipeline_rs.exists():
+        content = pipeline_rs.read_text()
+        content = content.replace(
+            "pub(crate) fn decode(",
+            "pub fn decode("
+        )
+        content = content.replace(
+            "pub(crate) fn deobfuscate_capturing<T>(",
+            "pub fn deobfuscate_capturing<T>("
+        )
+        pipeline_rs.write_text(content)
+        print("  Made deobfuscate_capturing public (definition)")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
