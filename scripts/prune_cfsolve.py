@@ -290,7 +290,7 @@ extern "C" {
 #define CFSOLVE_ERR_PARSE          3
 #define CFSOLVE_ERR_VM_NOT_FOUND   4
 #define CFSOLVE_ERR_INTERNAL       5
-const char* cfsolve_analyze(const char* orch_js, const char* opts_json, int* error_code);
+const char* cfsolve_analyze(const char* orch_js, const char* page_url, const char* initial_program, int* error_code);
 void cfsolve_free(char* ptr);
 #ifdef __cplusplus
 }
