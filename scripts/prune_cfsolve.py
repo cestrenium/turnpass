@@ -390,6 +390,22 @@ fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Strin
     let base = url::Url::parse(&url_str)
         .unwrap_or_else(|_| url::Url::parse("https://example.com/").unwrap());
     let prepared = PreparedSession::try_new(&source, &base).map_err(|e| {
+        // Debug: write the deobfuscated text on failure.
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::File::create("/tmp/cfsolve_encode_fail.txt") {
+            let _ = writeln!(f, "PreparedSession failed: {e:#}");
+            let _ = writeln!(f, "deobfuscated {} bytes, unconverged={:?}", deobf_text.len(), deobf.unconverged);
+            let lazy = deobf_text.matches("||(").count();
+            let _ = writeln!(f, "remaining ||( patterns: {}", lazy);
+            let _ = writeln!(f, "cf-chl in text: {}", deobf_text.contains("cf-chl"));
+            let _ = writeln!(f, "cf-chl as lazy: {}", deobf_text.contains("||(FX=`cf-chl`)") || deobf_text.contains("||(`cf-chl`"));
+            // Find all cf-chl occurrences with context
+            for (idx, _) in deobf_text.match_indices("cf-chl") {
+                let start = idx.saturating_sub(40);
+                let end = (idx + 40).min(deobf_text.len());
+                let _ = writeln!(f, "  cf-chl at {}: ...{}...", idx, &deobf_text[start..end]);
+            }
+        }
         eprintln!("cfsolve_encode: PreparedSession failed: {e:#}");
         ERR_DEOBFUSCATION
     })?;
