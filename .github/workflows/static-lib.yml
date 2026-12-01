@@ -2,7 +2,7 @@ name: Static Library
 
 # Builds the cfsolve-vm Rust static library (libcfsolve_vm.a) for each
 # supported target and uploads it as a downloadable artifact, so users
-# do not have to install Rust / cmake and compile it themselves.
+# do not have to install Rust / cmake / NDK and compile it themselves.
 #
 # Manual dispatch only. Optionally pass a release_tag to attach the
 # built artifacts to an existing GitHub Release (e.g. v0.2.0).
@@ -26,7 +26,7 @@ jobs:
   build:
     name: Build cfsolve-vm (${{ matrix.go_style }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -35,10 +35,23 @@ jobs:
             go_style: linux-amd64
             cross_pkgs: ''
             linker: ''
+            ndk_abi: ''
+            ndk_api: ''
+            ndk_package: ''
           - rust_target: aarch64-unknown-linux-gnu
             go_style: linux-arm64
             cross_pkgs: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
             linker: aarch64-linux-gnu-gcc
+            ndk_abi: ''
+            ndk_api: ''
+            ndk_package: ''
+          - rust_target: aarch64-linux-android
+            go_style: android-arm64
+            cross_pkgs: ''
+            linker: ''
+            ndk_abi: arm64-v8a
+            ndk_api: '24'
+            ndk_package: 'ndk;30.0.16248370'
     steps:
       - name: Checkout dev branch (source code)
         uses: actions/checkout@v4
@@ -51,11 +64,44 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - name: Install cross-compiler (${{ matrix.go_style }})
+      # The dtolnay action's `targets:` input is unreliable when the runner
+      # already has the stable toolchain pre-installed (it updates the host
+      # toolchain but skips adding rust-std for the requested target, causing
+      # `error[E0463]: can't find crate for std`). This explicit step is the
+      # authoritative fix and guarantees the target's std is present.
+      - name: Ensure rust-std for target is installed
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Install GNU cross-compiler (${{ matrix.go_style }})
         if: matrix.cross_pkgs != ''
         run: |
           sudo apt-get update
           sudo apt-get install -y ${{ matrix.cross_pkgs }}
+
+      - name: Set up Android SDK and NDK r30
+        if: matrix.ndk_package != ''
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ${{ matrix.ndk_package }}
+
+      - name: Set Android NDK environment
+        if: matrix.ndk_package != ''
+        run: |
+          NDK_VER="${{ matrix.ndk_package }}"
+          NDK_VER="${NDK_VER#ndk;}"
+          NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
+          echo "NDK version: $NDK_VER"
+          echo "NDK home:    $NDK_HOME"
+          test -d "$NDK_HOME"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_TOOLCHAIN_VERSION=$NDK_VER" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        if: matrix.ndk_package != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Install cmake
         run: pip install cmake
@@ -81,17 +127,18 @@ jobs:
 
       - name: Build static library
         env:
-          # Cross-linker for aarch64 (ignored for x86_64)
+          # GNU cross-linker for aarch64-unknown-linux-gnu (inert for other targets).
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: aarch64-linux-gnu-ar
           CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
           CXX_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
-          # Make cargo use git CLI for fetching (more reliable in CI)
+          # Make cargo use git CLI for fetching (more reliable in CI).
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
         run: |
           python3 scripts/prune_cfsolve.py \
             --commit "${{ steps.cfsolve.outputs.commit }}" \
             --target ${{ matrix.rust_target }} \
+            ${{ matrix.ndk_abi != '' && format('--ndk-abi {0} --ndk-api {1}', matrix.ndk_abi, matrix.ndk_api) || '' }} \
             --output-dir cfsolve-vm
 
       - name: Verify static library was produced
@@ -140,7 +187,7 @@ jobs:
       - name: Consolidate checksums
         run: |
           cat dist/checksums-*.txt > dist/checksums-cfsolve-vm.txt
-          rm -f dist/checksums-linux-*.txt
+          rm -f dist/checksums-*.txt
           ls -lh dist/
 
       - name: Attach static library to release
@@ -150,9 +197,12 @@ jobs:
           files: |
             dist/libcfsolve_vm-linux-amd64.a
             dist/libcfsolve_vm-linux-arm64.a
+            dist/libcfsolve_vm-android-arm64.a
             dist/cfsolve_vm.h
             dist/BUILD_INFO-linux-amd64
             dist/BUILD_INFO-linux-arm64
+            dist/BUILD_INFO-android-arm64
             dist/cfsolve-vm-linux-amd64.tar.gz
             dist/cfsolve-vm-linux-arm64.tar.gz
+            dist/cfsolve-vm-android-arm64.tar.gz
             dist/checksums-cfsolve-vm.txt
