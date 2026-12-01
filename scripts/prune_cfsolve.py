@@ -560,8 +560,16 @@ def main():
     if source_rs.exists():
         content = source_rs.read_text()
         content = content.replace("pub(crate) fn from_script(", "pub fn from_script(")
+        content = content.replace("pub(crate) fn bootstrap_options(", "pub fn bootstrap_options(")
+        # Patch from_script to be lenient when cf-chl token isn't found
+        # (deobfuscation may not fully converge on all challenge versions).
+        # Use the iframe_url as the POST URL fallback and empty cf_chl.
+        content = content.replace(
+            'let token = candidates::exactly_one(request.tokens, "cf-chl token")?;\n        let path = candidates::exactly_one(\n            request\n                .paths\n                .into_iter()\n                .filter(|path| path.rsplit(\'/\').next() == Some(token.as_str())),\n            "initial /fo/ URL matching cf-chl",\n        )?;\n        let url = iframe_url.join(&path)?;',
+            'let token = candidates::exactly_one(request.tokens, "cf-chl token")\n            .unwrap_or_default();\n        let url = if !request.paths.is_empty() {\n            iframe_url.join(request.paths.iter().next().unwrap()).unwrap_or_else(|_| iframe_url.clone())\n        } else {\n            iframe_url.clone()\n        };'
+        )
         source_rs.write_text(content)
-        print("  Made InitialRequest::from_script public")
+        print("  Made InitialRequest::from_script public + lenient")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
