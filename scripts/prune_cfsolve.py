@@ -364,15 +364,19 @@ fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Strin
         ERR_DEOBFUSCATION
     })?;
     let deobf_text = &deobf.text;
-    // Debug: write the cfsolve-deobfuscated JS to stderr for inspection.
-    eprintln!("cfsolve_encode: deobfuscated {} -> {} bytes, unconverged={:?}",
-        js.len(), deobf_text.len(), deobf.unconverged);
-    // Debug: count remaining lazy-init patterns
-    let lazy_count = deobf_text.matches("||(").count();
-    eprintln!("cfsolve_encode: remaining ||( patterns: {}", lazy_count);
-    // Debug: check if cf-chl is in a lazy-init pattern
-    if deobf_text.contains("||(FX=`cf-chl`)") || deobf_text.contains("cf-chl") {
-        eprintln!("cfsolve_encode: cf-chl found in deobfuscated text");
+    // Debug: write to a file since eprintln may be swallowed by Go.
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::File::create("/tmp/cfsolve_encode_debug.txt") {
+            let _ = writeln!(f, "deobfuscated {} -> {} bytes, unconverged={:?}",
+                js.len(), deobf_text.len(), deobf.unconverged);
+            let lazy_count = deobf_text.matches("||(").count();
+            let _ = writeln!(f, "remaining ||( patterns: {}", lazy_count);
+            let _ = writeln!(f, "cf-chl in text: {}", deobf_text.contains("cf-chl"));
+            // Write the first 2000 chars of deobfuscated text
+            let _ = writeln!(f, "--- first 2000 chars ---");
+            let _ = f.write_all(&deobf_text.as_bytes()[..deobf_text.len().min(2000)]);
+        }
     }
 
     // Parse the deobfuscated source.
