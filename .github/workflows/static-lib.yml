@@ -97,12 +97,6 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_TOOLCHAIN_VERSION=$NDK_VER" >> "$GITHUB_ENV"
 
-      - name: Install cargo-ndk
-        if: matrix.ndk_package != ''
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
-
       - name: Install cmake
         run: pip install cmake
 
