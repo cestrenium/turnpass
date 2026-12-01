@@ -311,9 +311,19 @@ def main():
     parser.add_argument("--commit", default="HEAD")
     parser.add_argument("--target", default=None,
                         help="Rust target triple (e.g. x86_64-unknown-linux-gnu, "
-                             "aarch64-unknown-linux-gnu). When set, cargo builds for "
-                             "that target and the .a is read from "
+                             "aarch64-unknown-linux-gnu, aarch64-linux-android). When set, "
+                             "cargo builds for that target and the .a is read from "
                              "target/<triple>/release/.")
+    parser.add_argument("--ndk-abi", default=None,
+                        help="Android ABI for cargo-ndk (e.g. arm64-v8a). When set "
+                             "together with --ndk-api, the build is driven through "
+                             "`cargo ndk -t <abi> -p <api>` so the Android NDK "
+                             "toolchain is used. Requires --target to be the matching "
+                             "Rust triple (e.g. aarch64-linux-android) and "
+                             "ANDROID_NDK_HOME to be set in the environment.")
+    parser.add_argument("--ndk-api", type=int, default=None,
+                        help="Android API level for cargo-ndk (e.g. 24). "
+                             "Required when --ndk-abi is set.")
     parser.add_argument("--output-dir", default="cfsolve-vm")
     args = parser.parse_args()
 
@@ -415,10 +425,29 @@ def main():
     cargo_env = os.environ.copy()
     cargo_env["PATH"] = os.path.expanduser("~/.cargo/bin:") + cargo_env.get("PATH", "")
 
-    build_cmd = ["cargo", "build", "--release", "--lib"]
-    if args.target:
-        build_cmd += ["--target", args.target]
-        print(f"  Target: {args.target}")
+    if args.ndk_abi:
+        if not args.ndk_api:
+            print("  --ndk-abi requires --ndk-api")
+            sys.exit(1)
+        if not args.target:
+            print("  --ndk-abi requires --target (the matching Rust triple)")
+            sys.exit(1)
+        if not cargo_env.get("ANDROID_NDK_HOME"):
+            print("  ANDROID_NDK_HOME is not set; cargo-ndk cannot find the NDK")
+            sys.exit(1)
+        # cargo-ndk wraps cargo: it selects the NDK sysroot/linker and injects
+        # --target <triple> itself, so we must NOT also pass --target to cargo.
+        build_cmd = ["cargo", "ndk",
+                     "-t", args.ndk_abi,
+                     "-p", str(args.ndk_api),
+                     "--",
+                     "build", "--release", "--lib"]
+        print(f"  Target: {args.target} (via cargo-ndk, abi={args.ndk_abi}, api={args.ndk_api})")
+    else:
+        build_cmd = ["cargo", "build", "--release", "--lib"]
+        if args.target:
+            build_cmd += ["--target", args.target]
+            print(f"  Target: {args.target}")
 
     result = subprocess.run(
         build_cmd,
