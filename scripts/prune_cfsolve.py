@@ -353,7 +353,7 @@ fn encode_with_params_inner(
     // We need to find the payload template ObjectExpression and evaluate its fields.
     use oxc::ast_visit::Visit;
     struct TemplateFinder<'s> {
-        script: crate::script::Script<'s>,
+        script: crate::js::Script<'s>,
         options: &'s crate::js::Options,
         fields: Option<Result<Vec<crate::challenge::payload::Field>, anyhow::Error>>,
     }
@@ -794,7 +794,18 @@ def main():
         content = ast_rs.read_text()
         content = content.replace("pub(crate) struct Script<'a>", "pub struct Script<'a>")
         ast_rs.write_text(content)
-        print("  Made Script public")
+        print("  Made Script struct public")
+
+    # Make the ast module public and re-export Script.
+    js_rs = work / "src" / "js.rs"
+    if js_rs.exists():
+        content = js_rs.read_text()
+        content = content.replace("pub(crate) mod ast;", "pub mod ast;")
+        # Also re-export Script at the js module level.
+        if "pub use ast::Script;" not in content:
+            content = content.replace("pub use objects::{Options, Payload, Window};", "pub use objects::{Options, Payload, Window};\npub use ast::Script;")
+        js_rs.write_text(content)
+        print("  Made ast module public + re-exported Script")
 
     script_rs = work / "src" / "script.rs"
     if script_rs.exists():
