@@ -347,6 +347,16 @@ def main():
     commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()[:12]
     print(f"  Using cfsolve commit: {commit_hash}")
 
+    # Remove cfsolve's rust-toolchain.toml so cargo uses the default toolchain
+    # (the one the CI installed and added cross-targets to). cfsolve pins to a
+    # specific version with profile="minimal", which lacks rust-std for our
+    # cross-compilation targets, causing E0463 "can't find crate for std".
+    for tcfile in ("rust-toolchain", "rust-toolchain.toml"):
+        p = work / tcfile
+        if p.exists():
+            p.unlink()
+            print(f"  Removed {tcfile} (pinned toolchain override)")
+
     print("2. Creating pruned Cargo project...")
     (work / "Cargo.toml").write_text(CARGO_TOML)
     (work / "src" / "lib.rs").write_text(LIB_RS)
