@@ -38,6 +38,7 @@ package cfsolve
 // Declare the FFI functions directly to avoid header parsing issues.
 extern const char* cfsolve_analyze(const char* orch_js, const char* page_url, const char* initial_program, int* error_code);
 extern const char* cfsolve_encode(const char* orch_js, const char* page_url, int* error_code);
+extern const char* cfsolve_encode_with_params(const char* alphabet, const char* modulus_hex, const char* secret_hex, const char* payload_json, int* error_code);
 extern void cfsolve_free(char* ptr);
 */
 import "C"
@@ -157,6 +158,45 @@ func Encode(orchestratorJS string, pageURL string) (string, error) {
 
         var errCode C.int
         resultPtr := C.cfsolve_encode(cOrch, cPageURL, &errCode)
+
+        if errCode != errOK {
+                return "", translateError(int(errCode))
+        }
+
+        if resultPtr == nil {
+                return "", fmt.Errorf("cfsolve: internal error (null output)")
+        }
+
+        defer C.cfsolve_free((*C.char)(unsafe.Pointer(resultPtr)))
+        return C.GoString(resultPtr), nil
+}
+
+// EncodeWithParams encodes a payload JSON using cfsolve's codec with
+// externally-provided encoding parameters. This bypasses PreparedSession
+// (which requires full deobfuscation convergence) and directly creates a
+// Codec from the alphabet, modulus, and secret.
+//
+// Parameters:
+//   - alphabet: the 64-character encoding alphabet
+//   - modulusHex: the RSA modulus as a hex string
+//   - secretHex: the 16-byte secret as a hex string (32 hex chars)
+//   - payloadJSON: the plaintext payload as a JSON object string
+func EncodeWithParams(alphabet, modulusHex, secretHex, payloadJSON string) (string, error) {
+        if len(alphabet) == 0 || len(modulusHex) == 0 || len(secretHex) == 0 || len(payloadJSON) == 0 {
+                return "", fmt.Errorf("cfsolve: all parameters are required")
+        }
+
+        cAlphabet := C.CString(alphabet)
+        defer C.free(unsafe.Pointer(cAlphabet))
+        cModulus := C.CString(modulusHex)
+        defer C.free(unsafe.Pointer(cModulus))
+        cSecret := C.CString(secretHex)
+        defer C.free(unsafe.Pointer(cSecret))
+        cPayload := C.CString(payloadJSON)
+        defer C.free(unsafe.Pointer(cPayload))
+
+        var errCode C.int
+        resultPtr := C.cfsolve_encode_with_params(cAlphabet, cModulus, cSecret, cPayload, &errCode)
 
         if errCode != errOK {
                 return "", translateError(int(errCode))

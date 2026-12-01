@@ -40,6 +40,12 @@ func Encode(orchestratorJS string, pageURL string) (string, error) {
         return "", fmt.Errorf("cfsolve static library not available (build with -tags cfsolve)")
 }
 
+// EncodeWithParams is a stub that returns an error when the cfsolve static
+// library is not available.
+func EncodeWithParams(alphabet, modulusHex, secretHex, payloadJSON string) (string, error) {
+        return "", fmt.Errorf("cfsolve static library not available (build with -tags cfsolve)")
+}
+
 func (r *AnalysisResult) HasInstalledOptions() bool { return false }
 func (r *AnalysisResult) HasWindowGlobals() bool    { return false }
 func (r *AnalysisResult) HasBuiltGlobals() bool     { return false }

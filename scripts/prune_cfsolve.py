@@ -245,6 +245,107 @@ pub extern "C" fn cfsolve_encode(
     }
 }
 
+/// Encode a payload JSON using cfsolve's codec with externally-provided parameters.
+///
+/// This bypasses PreparedSession entirely — the caller provides the alphabet,
+/// modulus (hex), secret (hex), and payload JSON. The function creates a Codec,
+/// generates a fresh random seed, and encodes the payload.
+///
+/// This is used when PreparedSession fails (deobfuscation doesn't converge)
+/// but the Go side has already extracted the encoding parameters.
+#[unsafe(no_mangle)]
+pub extern "C" fn cfsolve_encode_with_params(
+    alphabet: *const c_char,
+    modulus_hex: *const c_char,
+    secret_hex: *const c_char,
+    payload_json: *const c_char,
+    error_code: *mut c_int,
+) -> *const c_char {
+    let result = panic::catch_unwind(|| encode_with_params_inner(alphabet, modulus_hex, secret_hex, payload_json));
+    match result {
+        Ok(Ok(encoded)) => {
+            let c_str = CString::new(encoded).unwrap_or_default();
+            unsafe { *error_code = OK; }
+            c_str.into_raw()
+        }
+        Ok(Err(code)) => {
+            unsafe { *error_code = code; }
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            unsafe { *error_code = ERR_INTERNAL; }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn encode_with_params_inner(
+    alphabet: *const c_char,
+    modulus_hex: *const c_char,
+    secret_hex: *const c_char,
+    payload_json: *const c_char,
+) -> Result<String, c_int> {
+    let alphabet_str = unsafe {
+        if alphabet.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(alphabet).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+    let modulus_hex_str = unsafe {
+        if modulus_hex.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(modulus_hex).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+    let secret_hex_str = unsafe {
+        if secret_hex.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(secret_hex).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+    let payload_json_str = unsafe {
+        if payload_json.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(payload_json).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+
+    // Parse modulus from hex.
+    let modulus = num_bigint::BigUint::parse_bytes(modulus_hex_str.as_bytes(), 16)
+        .ok_or(ERR_INVALID_INPUT)?;
+
+    // Parse secret from hex (must be 16 bytes = 32 hex chars).
+    let secret_bytes = hex_decode(secret_hex_str).map_err(|_| ERR_INVALID_INPUT)?;
+    if secret_bytes.len() != 16 {
+        eprintln!("cfsolve_encode_with_params: secret must be 16 bytes, got {}", secret_bytes.len());
+        return Err(ERR_INVALID_INPUT);
+    }
+    let mut secret = [0u8; 16];
+    secret.copy_from_slice(&secret_bytes);
+
+    // Create the codec.
+    let codec = crate::challenge::codec::Codec::try_new(alphabet_str, modulus, secret)
+        .map_err(|e| {
+            eprintln!("cfsolve_encode_with_params: Codec::try_new failed: {e:#}");
+            ERR_INTERNAL
+        })?;
+
+    // Parse the payload JSON into a JsObject.
+    let payload: crate::js::JsObject = serde_json::from_str(payload_json_str)
+        .map_err(|e| {
+            eprintln!("cfsolve_encode_with_params: JSON parse failed: {e:#}");
+            ERR_INVALID_INPUT
+        })?;
+
+    // Generate a fresh random seed.
+    let mut seed = [0u8; 128]; // SEED_LENGTH = 128 bytes (1024 bits)
+    getrandom::fill(&mut seed).map_err(|_| ERR_INTERNAL)?;
+
+    // Encode.
+    let encoded = codec.encode(&payload, seed);
+    Ok(encoded)
+}
+
+fn hex_decode(hex: &str) -> Result<Vec<u8>, ()> {
+    if hex.len() % 2 != 0 { return Err(()); }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i+2], 16).map_err(|_| ()))
+        .collect()
+}
+
 fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<String, c_int> {
     let js = unsafe {
         if orch_js.is_null() { return Err(ERR_INVALID_INPUT); }
@@ -397,6 +498,7 @@ extern "C" {
 #define CFSOLVE_ERR_INTERNAL       5
 const char* cfsolve_analyze(const char* orch_js, const char* page_url, const char* initial_program, int* error_code);
 const char* cfsolve_encode(const char* orch_js, const char* page_url, int* error_code);
+const char* cfsolve_encode_with_params(const char* alphabet, const char* modulus_hex, const char* secret_hex, const char* payload_json, int* error_code);
 void cfsolve_free(char* ptr);
 #ifdef __cplusplus
 }
@@ -561,15 +663,18 @@ def main():
         content = source_rs.read_text()
         content = content.replace("pub(crate) fn from_script(", "pub fn from_script(")
         content = content.replace("pub(crate) fn bootstrap_options(", "pub fn bootstrap_options(")
-        # Patch from_script to be lenient when cf-chl token isn't found
-        # (deobfuscation may not fully converge on all challenge versions).
-        # Use the iframe_url as the POST URL fallback and empty cf_chl.
-        content = content.replace(
-            'let token = candidates::exactly_one(request.tokens, "cf-chl token")?;\n        let path = candidates::exactly_one(\n            request\n                .paths\n                .into_iter()\n                .filter(|path| path.rsplit(\'/\').next() == Some(token.as_str())),\n            "initial /fo/ URL matching cf-chl",\n        )?;\n        let url = iframe_url.join(&path)?;',
-            'let token = candidates::exactly_one(request.tokens, "cf-chl token")\n            .unwrap_or_default();\n        let url = if !request.paths.is_empty() {\n            iframe_url.join(request.paths.iter().next().unwrap()).unwrap_or_else(|_| iframe_url.clone())\n        } else {\n            iframe_url.clone()\n        };'
-        )
         source_rs.write_text(content)
-        print("  Made InitialRequest::from_script public + lenient")
+        print("  Made InitialRequest::from_script public")
+
+    # Make Codec public for direct encoding from FFI.
+    codec_rs = work / "src" / "challenge" / "codec.rs"
+    if codec_rs.exists():
+        content = codec_rs.read_text()
+        content = content.replace("pub(crate) struct Codec", "pub struct Codec")
+        content = content.replace("pub(crate) fn try_new(", "pub fn try_new(")
+        content = content.replace("pub(crate) fn encode(", "pub fn encode(")
+        codec_rs.write_text(content)
+        print("  Made Codec public")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
