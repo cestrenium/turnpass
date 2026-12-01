@@ -248,20 +248,23 @@ pub extern "C" fn cfsolve_encode(
 /// Encode a payload JSON using cfsolve's codec with externally-provided parameters.
 ///
 /// This bypasses PreparedSession entirely — the caller provides the alphabet,
-/// modulus (hex), secret (hex), and payload JSON. The function creates a Codec,
-/// generates a fresh random seed, and encodes the payload.
+/// modulus (hex), secret (hex), and the raw orchestrator JS. The function
+/// deobfuscates the JS, extracts ScriptState, builds the payload template,
+/// adds send-time fields, creates a Codec, and encodes the payload.
 ///
-/// This is used when PreparedSession fails (deobfuscation doesn't converge)
-/// but the Go side has already extracted the encoding parameters.
+/// This is used when PreparedSession fails (deobfuscation doesn't converge
+/// enough for InitialRequest) but the Go side has already extracted the
+/// encoding parameters.
 #[unsafe(no_mangle)]
 pub extern "C" fn cfsolve_encode_with_params(
     alphabet: *const c_char,
     modulus_hex: *const c_char,
     secret_hex: *const c_char,
-    payload_json: *const c_char,
+    orch_js: *const c_char,
+    page_url: *const c_char,
     error_code: *mut c_int,
 ) -> *const c_char {
-    let result = panic::catch_unwind(|| encode_with_params_inner(alphabet, modulus_hex, secret_hex, payload_json));
+    let result = panic::catch_unwind(|| encode_with_params_inner(alphabet, modulus_hex, secret_hex, orch_js, page_url));
     match result {
         Ok(Ok(encoded)) => {
             let c_str = CString::new(encoded).unwrap_or_default();
@@ -283,7 +286,8 @@ fn encode_with_params_inner(
     alphabet: *const c_char,
     modulus_hex: *const c_char,
     secret_hex: *const c_char,
-    payload_json: *const c_char,
+    orch_js: *const c_char,
+    page_url: *const c_char,
 ) -> Result<String, c_int> {
     let alphabet_str = unsafe {
         if alphabet.is_null() { return Err(ERR_INVALID_INPUT); }
@@ -297,9 +301,13 @@ fn encode_with_params_inner(
         if secret_hex.is_null() { return Err(ERR_INVALID_INPUT); }
         std::ffi::CStr::from_ptr(secret_hex).to_str().map_err(|_| ERR_INVALID_INPUT)?
     };
-    let payload_json_str = unsafe {
-        if payload_json.is_null() { return Err(ERR_INVALID_INPUT); }
-        std::ffi::CStr::from_ptr(payload_json).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    let js = unsafe {
+        if orch_js.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(orch_js).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+    let url_str = unsafe {
+        if page_url.is_null() { "https://example.com/".to_string() }
+        else { std::ffi::CStr::from_ptr(page_url).to_str().unwrap_or("https://example.com/").to_string() }
     };
 
     // Parse modulus from hex.
@@ -322,12 +330,74 @@ fn encode_with_params_inner(
             ERR_INTERNAL
         })?;
 
-    // Parse the payload JSON into a JsObject.
-    let payload: crate::js::JsObject = serde_json::from_str(payload_json_str)
-        .map_err(|e| {
-            eprintln!("cfsolve_encode_with_params: JSON parse failed: {e:#}");
-            ERR_INVALID_INPUT
-        })?;
+    // Deobfuscate the orchestrator JS to get the source for payload template extraction.
+    let deobf = crate::deobfuscate::deobfuscate(js.to_owned()).map_err(|e| {
+        eprintln!("cfsolve_encode_with_params: deobfuscate failed: {e:#}");
+        ERR_DEOBFUSCATION
+    })?;
+    let source = crate::script::Source::try_new(&deobf.text).map_err(|e| {
+        eprintln!("cfsolve_encode_with_params: Source::try_new failed: {e:#}");
+        ERR_PARSE
+    })?;
+
+    // Get the script for state extraction.
+    let script = source.script();
+
+    // Extract bootstrap options (static _cf_chl_opt values).
+    let options = crate::challenge::source::bootstrap_options(script);
+
+    // Try to get ScriptState (timing, counters, getters).
+    let state = crate::challenge::state::ScriptState::from_script(script, &options).ok();
+
+    // Extract payload template fields from the source.
+    // We need to find the payload template ObjectExpression and evaluate its fields.
+    use oxc::ast_visit::Visit;
+    struct TemplateFinder<'s> {
+        script: crate::script::Script<'s>,
+        options: &'s crate::js::Options,
+        fields: Option<Result<Vec<crate::challenge::payload::Field>, anyhow::Error>>,
+    }
+    impl<'s, 'a> Visit<'a> for TemplateFinder<'s> {
+        fn visit_object_expression(&mut self, object: &oxc::ast::ast::ObjectExpression<'a>) {
+            if crate::challenge::source::is_payload_template(object, self.options) {
+                self.fields = Some(crate::challenge::program::payload_fields(self.script, object, self.options));
+            }
+            oxc::ast_visit::walk::walk_object_expression(self, object);
+        }
+    }
+    let mut finder = TemplateFinder { script, options: &options, fields: None };
+    finder.visit_program(script.program);
+
+    let payload = if let Some(Ok(fields)) = finder.fields {
+        // Infer globals from the fields + state.
+        let window = if let Some(ref st) = state {
+            crate::challenge::payload::infer_globals(&fields, st, &options, &crate::js::Window::new())
+        } else {
+            crate::js::Window::new()
+        };
+        // Build the payload from template fields.
+        match crate::challenge::payload::build(&fields, &options, &window) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cfsolve_encode_with_params: payload build failed: {e:#}");
+                return Err(ERR_INTERNAL);
+            }
+        }
+    } else {
+        eprintln!("cfsolve_encode_with_params: no payload template found, using empty payload");
+        crate::js::Payload::new()
+    };
+
+    // Add send-time fields if we have state.
+    if let Some(ref st) = state {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        crate::challenge::payload::append_send_time_at(
+            &mut payload.clone(), st, &options, now,
+        );
+    }
 
     // Generate a fresh random seed.
     let mut seed = [0u8; 128]; // SEED_LENGTH = 128 bytes (1024 bits)
@@ -392,18 +462,21 @@ fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Strin
     let prepared = PreparedSession::try_new(&source, &base).map_err(|e| {
         // Debug: write the deobfuscated text on failure.
         use std::io::Write;
-        if let Ok(mut f) = std::fs::File::create("/tmp/cfsolve_encode_fail.txt") {
-            let _ = writeln!(f, "PreparedSession failed: {e:#}");
-            let _ = writeln!(f, "deobfuscated {} bytes, unconverged={:?}", deobf_text.len(), deobf.unconverged);
-            let lazy = deobf_text.matches("||(").count();
-            let _ = writeln!(f, "remaining ||( patterns: {}", lazy);
-            let _ = writeln!(f, "cf-chl in text: {}", deobf_text.contains("cf-chl"));
-            let _ = writeln!(f, "cf-chl as lazy: {}", deobf_text.contains("||(FX=`cf-chl`)") || deobf_text.contains("||(`cf-chl`"));
-            // Find all cf-chl occurrences with context
-            for (idx, _) in deobf_text.match_indices("cf-chl") {
-                let start = idx.saturating_sub(40);
-                let end = (idx + 40).min(deobf_text.len());
-                let _ = writeln!(f, "  cf-chl at {}: ...{}...", idx, &deobf_text[start..end]);
+        match std::fs::File::create("/tmp/cfsolve_encode_fail.txt") {
+            Ok(mut f) => {
+                let _ = writeln!(f, "PreparedSession failed: {e:#}");
+                let _ = writeln!(f, "deobfuscated {} bytes, unconverged={:?}", deobf_text.len(), deobf.unconverged);
+                let lazy = deobf_text.matches("||(").count();
+                let _ = writeln!(f, "remaining ||( patterns: {}", lazy);
+                let _ = writeln!(f, "cf-chl in text: {}", deobf_text.contains("cf-chl"));
+                for (idx, _) in deobf_text.match_indices("cf-chl") {
+                    let start = idx.saturating_sub(40);
+                    let end = (idx + 40).min(deobf_text.len());
+                    let _ = writeln!(f, "  cf-chl at {}: ...{}...", idx, &deobf_text[start..end]);
+                }
+            }
+            Err(fe) => {
+                eprintln!("cfsolve_encode: could not create debug file: {fe}");
             }
         }
         eprintln!("cfsolve_encode: PreparedSession failed: {e:#}");
@@ -693,8 +766,9 @@ def main():
         content = source_rs.read_text()
         content = content.replace("pub(crate) fn from_script(", "pub fn from_script(")
         content = content.replace("pub(crate) fn bootstrap_options(", "pub fn bootstrap_options(")
+        content = content.replace("pub(crate) fn is_payload_template(", "pub fn is_payload_template(")
         source_rs.write_text(content)
-        print("  Made InitialRequest::from_script public")
+        print("  Made InitialRequest::from_script + is_payload_template public")
 
     # Make Codec public for direct encoding from FFI.
     codec_rs = work / "src" / "challenge" / "codec.rs"
@@ -705,6 +779,14 @@ def main():
         content = content.replace("pub(crate) fn encode(", "pub fn encode(")
         codec_rs.write_text(content)
         print("  Made Codec public")
+
+    # Make payload_fields public for FFI access.
+    program_rs = work / "src" / "challenge" / "program.rs"
+    if program_rs.exists():
+        content = program_rs.read_text()
+        content = content.replace("fn payload_fields(", "pub fn payload_fields(")
+        program_rs.write_text(content)
+        print("  Made payload_fields public")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()

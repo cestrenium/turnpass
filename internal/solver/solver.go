@@ -430,38 +430,35 @@ func (s *Solver) clearFrom(ctx context.Context, pageURL string, opts Options, fe
 
                 // If cfsolve.Encode failed (deobfuscation didn't converge for
                 // PreparedSession), try cfsolve.EncodeWithParams using the Go-side
-                // extracted encoding parameters + the AST payload template.
-                // This uses cfsolve's Rust codec (same crypto) but with Go-extracted params.
+                // extracted encoding parameters + cfsolve's Rust payload builder.
+                // This uses cfsolve's Rust codec + ScriptState + payload template.
                 if encodeErr != nil && orchResult.EncoderParams != nil && orchResult.EncoderParams.Secret != [16]byte{} {
                         sink.Progress("calling cfsolve.EncodeWithParams (Go params + Rust codec)")
-                        // Build payload JSON from the AST template + cfsolve installed options.
-                        templatePayload := buildCfsolvePayloadJSON(cfResult, orchResult)
-                        if len(templatePayload) > 0 {
-                                secretHex := fmt.Sprintf("%x", orchResult.EncoderParams.Secret[:])
-                                modulusHex := orchResult.EncoderParams.Modulus.Text(16)
-                                encodedWP, wpErr := cfsolve.EncodeWithParams(
-                                        orchResult.EncoderParams.Alphabet,
-                                        modulusHex,
-                                        secretHex,
-                                        templatePayload,
-                                )
-                                if wpErr != nil {
-                                        sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams error: %v", wpErr))
-                                } else if len(encodedWP) > 100 {
-                                        sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams success: %d chars", len(encodedWP)))
-                                        postResult, err := PostChallenge(ctx, client, orchResult.InitialRequest,
-                                                orchResult.PageURL, encodedWP, StageOrchestrator, sink)
-                                        if err != nil {
-                                                sink.Progress(fmt.Sprintf("warning: cfsolve.EncodeWithParams POST failed: %v", err))
-                                        } else {
-                                                sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams POST result: status=%d, program=%d bytes",
-                                                        postResult.Status, len(postResult.Program)))
-                                                if len(postResult.Program) > 0 {
-                                                        sink.Artifact("orchestrator-response-program.bin", postResult.Program)
-                                                }
-                                                if postResult.Status == 200 {
-                                                        sink.Progress("cfsolve.EncodeWithParams POST succeeded with HTTP 200!")
-                                                }
+                        secretHex := fmt.Sprintf("%x", orchResult.EncoderParams.Secret[:])
+                        modulusHex := orchResult.EncoderParams.Modulus.Text(16)
+                        encodedWP, wpErr := cfsolve.EncodeWithParams(
+                                orchResult.EncoderParams.Alphabet,
+                                modulusHex,
+                                secretHex,
+                                orchResult.OrchestratorScript,
+                                orchResult.PageURL,
+                        )
+                        if wpErr != nil {
+                                sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams error: %v", wpErr))
+                        } else if len(encodedWP) > 100 {
+                                sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams success: %d chars", len(encodedWP)))
+                                postResult, err := PostChallenge(ctx, client, orchResult.InitialRequest,
+                                        orchResult.PageURL, encodedWP, StageOrchestrator, sink)
+                                if err != nil {
+                                        sink.Progress(fmt.Sprintf("warning: cfsolve.EncodeWithParams POST failed: %v", err))
+                                } else {
+                                        sink.Progress(fmt.Sprintf("cfsolve.EncodeWithParams POST result: status=%d, program=%d bytes",
+                                                postResult.Status, len(postResult.Program)))
+                                        if len(postResult.Program) > 0 {
+                                                sink.Artifact("orchestrator-response-program.bin", postResult.Program)
+                                        }
+                                        if postResult.Status == 200 {
+                                                sink.Progress("cfsolve.EncodeWithParams POST succeeded with HTTP 200!")
                                         }
                                 }
                         }
@@ -730,34 +727,3 @@ func ReadDocument(ctx context.Context, c *transport.BrowserClient, kind, rawURL 
 }
 
 const blankPageHTML = "<!DOCTYPE html><html><head></head><body></body></html>"
-
-// buildCfsolvePayloadJSON builds a plaintext payload JSON string for
-// cfsolve.EncodeWithParams. It uses the AST-based payload template
-// extraction, merging cfsolve's installed options if available.
-func buildCfsolvePayloadJSON(cfResult *cfsolve.AnalysisResult, orchResult *OrchestrationResult) string {
-        templateOptions := orchResult.InitialRequest.Options
-        if cfResult != nil && cfResult.HasInstalledOptions() {
-                // Merge cfsolve's installed options into the template options.
-                var installedOpts map[string]interface{}
-                if err := json.Unmarshal(cfResult.Options, &installedOpts); err == nil {
-                        if templateOptions == nil {
-                                templateOptions = make(map[string]string)
-                        }
-                        for k, v := range installedOpts {
-                                switch val := v.(type) {
-                                case string:
-                                        templateOptions[k] = val
-                                case map[string]interface{}:
-                                        if s, ok := val["value"].(string); ok {
-                                                templateOptions[k] = s
-                                        }
-                                }
-                        }
-                }
-        }
-        plaintextJSON, err := payload.ExtractAndBuild(orchResult.OrchestratorScript, templateOptions)
-        if err != nil || plaintextJSON == "" {
-                return ""
-        }
-        return plaintextJSON
-}

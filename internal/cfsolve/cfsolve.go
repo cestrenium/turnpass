@@ -38,7 +38,7 @@ package cfsolve
 // Declare the FFI functions directly to avoid header parsing issues.
 extern const char* cfsolve_analyze(const char* orch_js, const char* page_url, const char* initial_program, int* error_code);
 extern const char* cfsolve_encode(const char* orch_js, const char* page_url, int* error_code);
-extern const char* cfsolve_encode_with_params(const char* alphabet, const char* modulus_hex, const char* secret_hex, const char* payload_json, int* error_code);
+extern const char* cfsolve_encode_with_params(const char* alphabet, const char* modulus_hex, const char* secret_hex, const char* orch_js, const char* page_url, int* error_code);
 extern void cfsolve_free(char* ptr);
 */
 import "C"
@@ -171,18 +171,19 @@ func Encode(orchestratorJS string, pageURL string) (string, error) {
         return C.GoString(resultPtr), nil
 }
 
-// EncodeWithParams encodes a payload JSON using cfsolve's codec with
-// externally-provided encoding parameters. This bypasses PreparedSession
-// (which requires full deobfuscation convergence) and directly creates a
-// Codec from the alphabet, modulus, and secret.
+// EncodeWithParams encodes a payload using cfsolve's codec with externally-
+// provided encoding parameters and the raw orchestrator JS. The FFI
+// deobfuscates the JS, extracts ScriptState, builds the payload template,
+// adds send-time fields, and encodes using the Rust codec.
 //
 // Parameters:
 //   - alphabet: the 64-character encoding alphabet
 //   - modulusHex: the RSA modulus as a hex string
 //   - secretHex: the 16-byte secret as a hex string (32 hex chars)
-//   - payloadJSON: the plaintext payload as a JSON object string
-func EncodeWithParams(alphabet, modulusHex, secretHex, payloadJSON string) (string, error) {
-        if len(alphabet) == 0 || len(modulusHex) == 0 || len(secretHex) == 0 || len(payloadJSON) == 0 {
+//   - orchestratorJS: the raw orchestrator JavaScript source
+//   - pageURL: the page URL (used for URL resolution)
+func EncodeWithParams(alphabet, modulusHex, secretHex, orchestratorJS, pageURL string) (string, error) {
+        if len(alphabet) == 0 || len(modulusHex) == 0 || len(secretHex) == 0 || len(orchestratorJS) == 0 {
                 return "", fmt.Errorf("cfsolve: all parameters are required")
         }
 
@@ -192,11 +193,17 @@ func EncodeWithParams(alphabet, modulusHex, secretHex, payloadJSON string) (stri
         defer C.free(unsafe.Pointer(cModulus))
         cSecret := C.CString(secretHex)
         defer C.free(unsafe.Pointer(cSecret))
-        cPayload := C.CString(payloadJSON)
-        defer C.free(unsafe.Pointer(cPayload))
+        cOrch := C.CString(orchestratorJS)
+        defer C.free(unsafe.Pointer(cOrch))
+
+        var cPageURL *C.char
+        if pageURL != "" {
+                cPageURL = C.CString(pageURL)
+                defer C.free(unsafe.Pointer(cPageURL))
+        }
 
         var errCode C.int
-        resultPtr := C.cfsolve_encode_with_params(cAlphabet, cModulus, cSecret, cPayload, &errCode)
+        resultPtr := C.cfsolve_encode_with_params(cAlphabet, cModulus, cSecret, cOrch, cPageURL, &errCode)
 
         if errCode != errOK {
                 return "", translateError(int(errCode))
