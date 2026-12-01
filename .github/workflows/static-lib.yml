@@ -97,8 +97,10 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_TOOLCHAIN_VERSION=$NDK_VER" >> "$GITHUB_ENV"
 
-      - name: Install cmake
-        run: pip install cmake
+      - name: Install cmake and binutils
+        run: |
+          pip install cmake
+          sudo apt-get update && sudo apt-get install -y binutils
 
       - name: Cache cargo registry and git
         uses: actions/cache@v4
