@@ -442,22 +442,49 @@ def main():
         if not args.target:
             print("  --ndk-abi requires --target (the matching Rust triple)")
             sys.exit(1)
-        if not cargo_env.get("ANDROID_NDK_HOME"):
-            print("  ANDROID_NDK_HOME is not set; cargo-ndk cannot find the NDK")
+        ndk_home = cargo_env.get("ANDROID_NDK_HOME")
+        if not ndk_home:
+            print("  ANDROID_NDK_HOME is not set; cannot configure NDK toolchain")
             sys.exit(1)
-        # cargo-ndk wraps cargo: it selects the NDK sysroot/linker and injects
-        # --target <triple> itself, so we must NOT also pass --target to cargo.
-        build_cmd = ["cargo", "ndk",
-                     "-t", args.ndk_abi,
-                     "-p", str(args.ndk_api),
-                     "--",
-                     "build", "--release", "--lib"]
-        print(f"  Target: {args.target} (via cargo-ndk, abi={args.ndk_abi}, api={args.ndk_api})")
-    else:
-        build_cmd = ["cargo", "build", "--release", "--lib"]
-        if args.target:
-            build_cmd += ["--target", args.target]
-            print(f"  Target: {args.target}")
+        ndk_home = Path(ndk_home)
+        # The NDK ships a prebuilt clang wrapper per (triple, api-level).
+        # We configure it as the linker and C/C++ compiler via .cargo/config.toml
+        # and CC_*/CXX_*/AR_* env vars, then use plain `cargo build --target`.
+        # This avoids the cargo-ndk wrapper (whose v4 CLI is incompatible and panics).
+        prebuilt = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
+        if not prebuilt.exists():
+            # macOS host fallback (not used in CI but useful for local dev).
+            prebuilt = ndk_home / "toolchains" / "llvm" / "prebuilt" / "darwin-x86_64" / "bin"
+        clang = prebuilt / f"{args.target}{args.ndk_api}-clang"
+        clangxx = prebuilt / f"{args.target}{args.ndk_api}-clang++"
+        llvm_ar = prebuilt / "llvm-ar"
+        if not clang.exists():
+            print(f"  NDK clang not found: {clang}")
+            sys.exit(1)
+        # Write .cargo/config.toml so cargo uses the NDK linker.
+        cargo_cfg_dir = work / ".cargo"
+        cargo_cfg_dir.mkdir(exist_ok=True)
+        target_slug = args.target.replace("-", "_")
+        (cargo_cfg_dir / "config.toml").write_text(
+            f'[target.{args.target}]\n'
+            f'linker = "{clang}"\n'
+            f'ar = "{llvm_ar}"\n'
+        )
+        # Also set env vars for build scripts (cc crate, etc.).
+        cargo_env[f"CC_{target_slug}"] = str(clang)
+        cargo_env[f"CXX_{target_slug}"] = str(clangxx)
+        cargo_env[f"AR_{target_slug}"] = str(llvm_ar)
+        print(f"  NDK toolchain: {prebuilt}")
+        print(f"  CC  = {clang}")
+        print(f"  CXX = {clangxx}")
+        print(f"  AR  = {llvm_ar}")
+
+    build_cmd = ["cargo", "build", "--release", "--lib"]
+    if args.target:
+        build_cmd += ["--target", args.target]
+        print(f"  Target: {args.target}")
+    if args.ndk_abi:
+        print(f"  Android ABI: {args.ndk_abi}, API: {args.ndk_api}")
 
     result = subprocess.run(
         build_cmd,
