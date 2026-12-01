@@ -277,7 +277,7 @@ fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Strin
 
     // Merge installed options into request options.
     let mut options = program.request.options.clone();
-    for (k, v) in &program.installed.options {
+    for (k, v) in program.installed.options.iter() {
         options.insert(k.clone(), v.clone());
     }
 
