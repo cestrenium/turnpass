@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test and Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev branch (source code)
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Check formatting
+        run: |
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "The following files need formatting:"
+            gofmt -l .
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -v -race ./...
+
+      - name: Build turnpass
+        run: go build -v -o /tmp/turnpass ./cmd/turnpass
+
+      - name: Build turnpass-x
+        run: go build -v -o /tmp/turnpass-x ./cmd/turnpass-x
+
+  cross-compile:
+    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+    steps:
+      - name: Checkout dev branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Build turnpass
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: go build -v -o /tmp/turnpass-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/turnpass
+
+      - name: Build turnpass-x
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: go build -v -o /tmp/turnpass-x-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/turnpass-x
+
+  cfsolve-test:
+    name: cfsolve FFI tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Find latest cfsolve-vm artifact run
+        id: find-run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Find the latest successful run of the Static Library workflow
+          # that produced a cfsolve-vm-linux-amd64 artifact.
+          RUN_ID=$(gh run list \
+            --repo cestrenium/turnpass \
+            --workflow=static-lib.yml \
+            --status=completed \
+            --limit=10 \
+            --json databaseId,conclusion \
+            --jq '[.[] | select(.conclusion=="success")] | .[0].databaseId')
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No successful Static Library run found."
+          else
+            echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Latest successful Static Library run: $RUN_ID"
+          fi
+
+      - name: Download cfsolve-vm artifact
+        if: steps.find-run.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p cfsolve-vm-artifact
+          gh run download ${{ steps.find-run.outputs.run_id }} \
+            --repo cestrenium/turnpass \
+            --name cfsolve-vm-linux-amd64 \
+            --dir cfsolve-vm-artifact
+          ls -lh cfsolve-vm-artifact/
+
+      - name: Install cfsolve-vm static library
+        if: steps.find-run.outputs.available == 'true'
+        run: |
+          mkdir -p cfsolve-vm
+          cp cfsolve-vm-artifact/libcfsolve_vm-linux-amd64.a cfsolve-vm/libcfsolve_vm.a
+          cp cfsolve-vm-artifact/cfsolve_vm.h cfsolve-vm/cfsolve_vm.h
+          ls -lh cfsolve-vm/
+
+      - name: Run cfsolve FFI tests
+        if: steps.find-run.outputs.available == 'true'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -tags cfsolve -v -count=1 ./internal/cfsolve/
+
+      - name: Build with cfsolve tag
+        if: steps.find-run.outputs.available == 'true'
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          go build -tags cfsolve -v -o /tmp/turnpass-cfsolve ./cmd/turnpass
+          go build -tags cfsolve -v -o /tmp/turnpass-x-cfsolve ./cmd/turnpass-x
+
+      - name: Skip (no artifact available)
+        if: steps.find-run.outputs.available != 'true'
+        run: echo "No cfsolve-vm artifact available yet. Skipping cfsolve FFI tests. Run the Static Library workflow first."
