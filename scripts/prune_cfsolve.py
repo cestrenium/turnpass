@@ -211,6 +211,99 @@ fn analyze_inner(orch_js: *const c_char, page_url: *const c_char, initial_progra
 pub extern "C" fn cfsolve_free(ptr: *mut c_char) {
     if !ptr.is_null() { unsafe { let _ = CString::from_raw(ptr); } }
 }
+
+/// Encode the first orchestrator payload using cfsolve's full VM pipeline.
+///
+/// This calls PreparedSession::try_new (which does InitialRequest, encoder
+/// extraction, installed::read, codec construction), evaluates the payload
+/// template fields, creates a session encoder with a fresh random seed,
+/// and returns the encoded payload string.
+///
+/// Returns the encoded payload as a C string (caller must cfsolve_free),
+/// or null on error (error_code is set).
+#[unsafe(no_mangle)]
+pub extern "C" fn cfsolve_encode(
+    orch_js: *const c_char,
+    page_url: *const c_char,
+    error_code: *mut c_int,
+) -> *const c_char {
+    let result = panic::catch_unwind(|| encode_inner(orch_js, page_url));
+    match result {
+        Ok(Ok(encoded)) => {
+            let c_str = CString::new(encoded).unwrap_or_default();
+            unsafe { *error_code = OK; }
+            c_str.into_raw()
+        }
+        Ok(Err(code)) => {
+            unsafe { *error_code = code; }
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            unsafe { *error_code = ERR_INTERNAL; }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<String, c_int> {
+    let js = unsafe {
+        if orch_js.is_null() { return Err(ERR_INVALID_INPUT); }
+        std::ffi::CStr::from_ptr(orch_js).to_str().map_err(|_| ERR_INVALID_INPUT)?
+    };
+    let url_str = unsafe {
+        if page_url.is_null() { "https://example.com/".to_string() }
+        else { std::ffi::CStr::from_ptr(page_url).to_str().unwrap_or("https://example.com/").to_string() }
+    };
+
+    // Parse the deobfuscated source.
+    let source = Source::try_new(js).map_err(|_| ERR_PARSE)?;
+
+    // Build the prepared session — this does InitialRequest, encoder extraction,
+    // installed::read, codec construction, and payload field extraction.
+    let base = url::Url::parse(&url_str)
+        .unwrap_or_else(|_| url::Url::parse("https://example.com/").unwrap());
+    let prepared = PreparedSession::try_new(&source, &base).map_err(|e| {
+        eprintln!("cfsolve_encode: PreparedSession failed: {e:#}");
+        ERR_DEOBFUSCATION
+    })?;
+
+    // Get the script state (timing, counters, getters).
+    let state = prepared.state().map_err(|e| {
+        eprintln!("cfsolve_encode: state failed: {e:#}");
+        ERR_INTERNAL
+    })?;
+
+    let program = prepared.into_program();
+
+    // Merge installed options into request options.
+    let mut options = program.request.options.clone();
+    for (k, v) in &program.installed.options {
+        options.insert(k.clone(), v.clone());
+    }
+
+    // Infer window globals from payload fields.
+    let window = crate::challenge::payload::infer_globals(
+        &program.payload_fields, &state, &options, &program.installed.window,
+    );
+
+    // Build the plaintext payload by evaluating template fields.
+    let plaintext = crate::challenge::payload::build(
+        &program.payload_fields, &options, &window,
+    ).map_err(|e| {
+        eprintln!("cfsolve_encode: payload build failed: {e:#}");
+        ERR_INTERNAL
+    })?;
+
+    // Create a session encoder with a fresh random seed.
+    let encoder = program.session_encoder().map_err(|e| {
+        eprintln!("cfsolve_encode: session_encoder failed: {e:#}");
+        ERR_INTERNAL
+    })?;
+
+    // Encode the payload.
+    let encoded = encoder.encode(&plaintext);
+    Ok(encoded)
+}
 '''
 
 LIB_RS = r'''//! Pruned cfsolve VM library for turnpass (static, CGO).
@@ -291,6 +384,7 @@ extern "C" {
 #define CFSOLVE_ERR_VM_NOT_FOUND   4
 #define CFSOLVE_ERR_INTERNAL       5
 const char* cfsolve_analyze(const char* orch_js, const char* page_url, const char* initial_program, int* error_code);
+const char* cfsolve_encode(const char* orch_js, const char* page_url, int* error_code);
 void cfsolve_free(char* ptr);
 #ifdef __cplusplus
 }
@@ -430,6 +524,32 @@ def main():
         )
         pipeline_rs.write_text(content)
         print("  Made deobfuscate_capturing public (definition)")
+
+    # Make payload module functions public for FFI access.
+    payload_rs = work / "src" / "challenge" / "payload.rs"
+    if payload_rs.exists():
+        content = payload_rs.read_text()
+        content = content.replace("pub(crate) fn infer_globals(", "pub fn infer_globals(")
+        content = content.replace("pub(crate) fn build(", "pub fn build(")
+        content = content.replace("pub(crate) fn append_send_time_at(", "pub fn append_send_time_at(")
+        payload_rs.write_text(content)
+        print("  Made payload functions public")
+
+    # Make ScriptState::from_script public for FFI access.
+    state_rs = work / "src" / "challenge" / "state.rs"
+    if state_rs.exists():
+        content = state_rs.read_text()
+        content = content.replace("pub(crate) fn from_script(", "pub fn from_script(")
+        state_rs.write_text(content)
+        print("  Made ScriptState::from_script public")
+
+    # Make InitialRequest::from_script public (needed by PreparedSession).
+    source_rs = work / "src" / "challenge" / "source.rs"
+    if source_rs.exists():
+        content = source_rs.read_text()
+        content = content.replace("pub(crate) fn from_script(", "pub fn from_script(")
+        source_rs.write_text(content)
+        print("  Made InitialRequest::from_script public")
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
