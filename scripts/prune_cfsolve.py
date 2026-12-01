@@ -255,8 +255,20 @@ fn encode_inner(orch_js: *const c_char, page_url: *const c_char) -> Result<Strin
         else { std::ffi::CStr::from_ptr(page_url).to_str().unwrap_or("https://example.com/").to_string() }
     };
 
+    // Deobfuscate the orchestrator JS using cfsolve's own deobfuscation pipeline.
+    // PreparedSession requires deobfuscated input — it expects cf-chl tokens and
+    // /fo/ paths to be visible as string literals.
+    let deobf = crate::deobfuscate::deobfuscate(js.to_owned()).map_err(|e| {
+        eprintln!("cfsolve_encode: deobfuscate failed: {e:#}");
+        ERR_DEOBFUSCATION
+    })?;
+    let deobf_text = &deobf.text;
+
     // Parse the deobfuscated source.
-    let source = Source::try_new(js).map_err(|_| ERR_PARSE)?;
+    let source = Source::try_new(deobf_text).map_err(|e| {
+        eprintln!("cfsolve_encode: Source::try_new failed: {e:#}");
+        ERR_PARSE
+    })?;
 
     // Build the prepared session — this does InitialRequest, encoder extraction,
     // installed::read, codec construction, and payload field extraction.

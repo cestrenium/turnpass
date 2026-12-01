@@ -403,13 +403,9 @@ func (s *Solver) clearFrom(ctx context.Context, pageURL string, opts Options, fe
 
                 // Try cfsolve.Encode — the full VM pipeline that produces the
                 // correctly encoded payload (PreparedSession + payload build + encode).
-                // This uses the deobfuscated orchestrator JS.
-                deobfJS := orchResult.OrchestratorScript
-                if deobf, err := deobfuscate.DeobfuscateWithInlining(orchResult.OrchestratorScript); err == nil && len(deobf) > 0 {
-                        deobfJS = deobf
-                }
+                // cfsolve does its own deobfuscation internally, so pass the raw JS.
                 sink.Progress("calling cfsolve.Encode (full VM pipeline)")
-                encodedPayload, encodeErr := cfsolve.Encode(deobfJS, orchResult.PageURL)
+                encodedPayload, encodeErr := cfsolve.Encode(orchResult.OrchestratorScript, orchResult.PageURL)
                 if encodeErr != nil {
                         sink.Progress(fmt.Sprintf("cfsolve.Encode error: %v", encodeErr))
                 } else if len(encodedPayload) > 100 {
