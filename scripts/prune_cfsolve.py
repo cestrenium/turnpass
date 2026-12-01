@@ -516,6 +516,21 @@ def main():
         shutil.copy2(a_file, dest)
         print(f"  Copied {a_file.name} ({a_file.stat().st_size // 1024} KB)")
 
+        # Strip the .llvmbc section embedded by Rust's thin LTO.
+        # Go's cgo rejects static archives containing this section:
+        #   "disallowed LTO section .llvmbc in #cgo LDFLAGS"
+        # Removing it makes the .a compatible with `go build -tags cfsolve`.
+        strip_result = subprocess.run(
+            ["objcopy", "--remove-section", ".llvmbc", str(dest)],
+            capture_output=True, text=True
+        )
+        if strip_result.returncode == 0:
+            print(f"  Stripped .llvmbc section ({dest.stat().st_size // 1024} KB)")
+        else:
+            # objcopy might not be installed or the section might not exist;
+            # warn but don't fail (the build may still work without LTO).
+            print(f"  Warning: could not strip .llvmbc: {strip_result.stderr.strip()[:200]}")
+
     (output_dir / "cfsolve_vm.h").write_text(CFSOLVE_VM_H)
     (output_dir / "BUILD_INFO").write_text(f"cfsolve_commit={commit_hash}\n")
     print(f"  Wrote cfsolve_vm.h and BUILD_INFO (commit: {commit_hash})")
