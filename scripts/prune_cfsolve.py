@@ -788,6 +788,21 @@ def main():
         program_rs.write_text(content)
         print("  Made payload_fields public")
 
+    # Make Script and Source::script public for FFI access.
+    ast_rs = work / "src" / "js" / "ast.rs"
+    if ast_rs.exists():
+        content = ast_rs.read_text()
+        content = content.replace("pub(crate) struct Script<'a>", "pub struct Script<'a>")
+        ast_rs.write_text(content)
+        print("  Made Script public")
+
+    script_rs = work / "src" / "script.rs"
+    if script_rs.exists():
+        content = script_rs.read_text()
+        content = content.replace("pub(crate) fn script(", "pub fn script(")
+        script_rs.write_text(content)
+        print("  Made Source::script public")
+
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
     cargo_env["PATH"] = os.path.expanduser("~/.cargo/bin:") + cargo_env.get("PATH", "")
