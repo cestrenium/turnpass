@@ -78,9 +78,7 @@ jobs:
 
       - name: Install cargo-ndk
         if: matrix.ndk_abi != ''
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
+        run: cargo install cargo-ndk@3.6.0 --locked
 
       - name: Cache Android NDK r30
         if: matrix.ndk_abi != ''
