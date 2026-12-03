@@ -399,6 +399,14 @@ def main():
         if args.target:
             build_cmd += ["--target", args.target]
             print(f"  Target: {args.target}")
+            # For GNU cross-compilation, use the cross-gcc as linker (not rust-lld)
+            # to avoid --fix-cortex-a53-843419 errors on non-aarch64 hosts.
+            if args.target == "aarch64-unknown-linux-gnu":
+                cargo_env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "aarch64-linux-gnu-gcc"
+                cargo_env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR"] = "aarch64-linux-gnu-ar"
+                cargo_env["CC_aarch64_unknown_linux_gnu"] = "aarch64-linux-gnu-gcc"
+                cargo_env["CXX_aarch64_unknown_linux_gnu"] = "aarch64-linux-gnu-g++"
+                print(f"  Using GNU cross-compiler for {args.target}")
 
     result = subprocess.run(
         build_cmd,
