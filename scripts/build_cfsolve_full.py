@@ -260,6 +260,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 
+# cfsolve's [patch.crates-io] only works in the workspace root. Since this
+# crate is the root, we must replicate the patch here so cargo uses the
+# vendored wreq/btls-sys/http2 (which have cfsolve-specific patches for
+# Chrome 154's ClientHello fields).
+[patch.crates-io]
+btls-sys = { path = "../vendor/btls-sys" }
+wreq = { path = "../vendor/wreq" }
+http2 = { path = "../vendor/http2" }
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
