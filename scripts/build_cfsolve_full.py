@@ -341,6 +341,10 @@ def main():
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
     cargo_env["PATH"] = os.path.expanduser("~/.cargo/bin:") + cargo_env.get("PATH", "")
+    # cfsolve pins to Rust 1.98.0 via rust-toolchain.toml. That file only
+    # applies to cfsolve's directory, not our wrapper crate. Set RUSTUP_TOOLCHAIN
+    # so the wrapper crate also uses 1.98.0.
+    cargo_env["RUSTUP_TOOLCHAIN"] = "1.98.0"
 
     if args.ndk_abi:
         if not args.ndk_api:
@@ -367,6 +371,8 @@ def main():
         cargo_env[f"CC_{target_slug}"] = str(clang)
         cargo_env[f"CXX_{target_slug}"] = str(clangxx)
         cargo_env[f"AR_{target_slug}"] = str(llvm_ar)
+        # bindgen needs the target triple to avoid "Unversioned target triples" errors.
+        cargo_env["BINDGEN_EXTRA_CLANG_ARGS"] = f"--target={args.target} --sysroot={ndk_home}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
         print(f"  NDK toolchain: {prebuilt}")
 
     build_cmd = ["cargo", "build", "--release", "--lib"]
