@@ -388,20 +388,33 @@ def main():
         if not args.target:
             print("  --ndk-abi requires --target")
             sys.exit(1)
-        if not cargo_env.get("ANDROID_NDK_HOME"):
+        ndk_home = cargo_env.get("ANDROID_NDK_HOME")
+        if not ndk_home:
             print("  ANDROID_NDK_HOME is not set")
             sys.exit(1)
-        # Use cargo-ndk for Android cross-compilation. It handles the NDK
-        # toolchain selection, sysroot, and linker configuration automatically.
-        # The Android bindgen patch (applied above) sets ANDROID_PLATFORM so
-        # btls-sys's bindgen gets the versioned target triple.
+        ndk_home = Path(ndk_home)
+        prebuilt = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
+        clang = prebuilt / f"{args.target}{args.ndk_api}-clang"
+        clangxx = prebuilt / f"{args.target}{args.ndk_api}-clang++"
+        llvm_ar = prebuilt / "llvm-ar"
+        cargo_cfg_dir = wrapper / ".cargo"
+        cargo_cfg_dir.mkdir(exist_ok=True)
+        target_slug = args.target.replace("-", "_")
+        (cargo_cfg_dir / "config.toml").write_text(
+            f'[target.{args.target}]\nlinker = "{clang}"\nar = "{llvm_ar}"\n'
+        )
+        cargo_env[f"CC_{target_slug}"] = str(clang)
+        cargo_env[f"CXX_{target_slug}"] = str(clangxx)
+        cargo_env[f"AR_{target_slug}"] = str(llvm_ar)
+        # Set ANDROID_PLATFORM so the btls-sys bindgen patch can read it.
         cargo_env["ANDROID_PLATFORM"] = f"android-{args.ndk_api}"
-        print(f"  Android ABI: {args.ndk_abi}, API: {args.ndk_api}")
-        print(f"  Using cargo-ndk for cross-compilation")
+        cargo_env["ANDROID_NATIVE_API_LEVEL"] = str(args.ndk_api)
+        print(f"  NDK toolchain: {prebuilt}")
+        print(f"  Android API: {args.ndk_api}")
 
     if args.ndk_abi:
-        build_cmd = ["cargo", "ndk", "-t", args.ndk_abi, "-p", str(args.ndk_api), "--", "build", "--release", "--lib"]
-        print(f"  Target: {args.target} (via cargo-ndk)")
+        build_cmd = ["cargo", "build", "--release", "--lib", "--target", args.target]
+        print(f"  Target: {args.target} (manual NDK config)")
     else:
         build_cmd = ["cargo", "build", "--release", "--lib"]
         if args.target:
