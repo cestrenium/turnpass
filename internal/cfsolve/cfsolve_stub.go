@@ -2,7 +2,7 @@
 // This allows the project to build without CGO/cfsolve by default.
 // Build with -tags cfsolve to enable the real implementation.
 
-//go:build !cfsolve
+//go:build !cfsolve-pruned
 
 package cfsolve
 

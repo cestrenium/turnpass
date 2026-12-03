@@ -25,7 +25,7 @@
 //
 //      python3 scripts/prune_cfsolve.py --commit <latest>
 //
-//go:build cfsolve
+//go:build cfsolve-pruned
 
 package cfsolve
 
