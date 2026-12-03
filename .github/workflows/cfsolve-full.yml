@@ -25,7 +25,7 @@ permissions:
 jobs:
   build:
     name: Build cfsolve-full (${{ matrix.go_style }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -34,30 +34,34 @@ jobs:
           - rust_target: x86_64-unknown-linux-gnu
             go_style: linux-amd64
             cross_pkgs: ''
-            linker: ''
             ndk_abi: ''
             ndk_api: ''
-            ndk_package: ''
           - rust_target: aarch64-unknown-linux-gnu
             go_style: linux-arm64
             cross_pkgs: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
             ndk_abi: ''
             ndk_api: ''
-            ndk_package: ''
           - rust_target: aarch64-linux-android
             go_style: android-arm64
             cross_pkgs: ''
-            linker: ''
             ndk_abi: arm64-v8a
-            ndk_api: '24'
-            ndk_package: 'ndk;30.0.16248370'
+            ndk_api: '33'
     steps:
       - name: Checkout dev branch (source code)
         uses: actions/checkout@v4
         with:
           ref: dev
           fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev clang llvm-dev binutils ${{ matrix.cross_pkgs }}
+
+      - name: Set LIBCLANG_PATH
+        run: |
+          LIBCLANG_PATH=$(llvm-config --libdir 2>/dev/null || echo "/usr/lib/llvm-14/lib")
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -72,35 +76,32 @@ jobs:
       - name: Ensure rust-std for target is installed
         run: rustup +1.98.0 target add ${{ matrix.rust_target }}
 
-      - name: Install GNU cross-compiler (${{ matrix.go_style }})
-        if: matrix.cross_pkgs != ''
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.cross_pkgs }}
-
-      - name: Set up Android SDK and NDK r30
-        if: matrix.ndk_package != ''
-        uses: android-actions/setup-android@v3
+      - name: Install cargo-ndk
+        if: matrix.ndk_abi != ''
+        uses: taiki-e/install-action@v2
         with:
-          packages: ${{ matrix.ndk_package }}
+          tool: cargo-ndk
 
-      - name: Set Android NDK environment
-        if: matrix.ndk_package != ''
-        run: |
-          NDK_VER="${{ matrix.ndk_package }}"
-          NDK_VER="${NDK_VER#ndk;}"
-          NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
-          echo "NDK version: $NDK_VER"
-          echo "NDK home:    $NDK_HOME"
-          test -d "$NDK_HOME"
-          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_HOME" >> "$GITHUB_ENV"
+      - name: Cache Android NDK r30
+        if: matrix.ndk_abi != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-r30
+          key: android-ndk-r30-linux
 
-      - name: Install cmake, binutils, and libclang
+      - name: Setup Android NDK r30
+        if: matrix.ndk_abi != ''
         run: |
-          pip install cmake
-          sudo apt-get update
-          sudo apt-get install -y binutils libclang-dev
+          if [ -d "$HOME/android-ndk-r30" ]; then
+            echo "NDK r30 found in cache"
+          else
+            echo "Downloading NDK r30..."
+            cd /tmp
+            curl -sLf -o ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            unzip -q ndk.zip -d "$HOME/"
+          fi
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk-r30" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$HOME/android-ndk-r30" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry and git
         uses: actions/cache@v4
@@ -123,10 +124,6 @@ jobs:
 
       - name: Build static library
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: aarch64-linux-gnu-ar
-          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
-          CXX_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
         run: |
           python3 scripts/build_cfsolve_full.py \
