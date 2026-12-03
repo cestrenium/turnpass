@@ -343,6 +343,20 @@ def main():
     # that match that version. Using a newer Rust version causes field
     # visibility errors on #[non_exhaustive] structs.
 
+    # Apply the Android bindgen patch if building for Android.
+    # The patch fixes "Unversioned target triples are not supported!" in
+    # btls-sys's bindgen step on NDK r26+.
+    if args.ndk_abi:
+        print("  Applying Android bindgen patch...")
+        patch_path = Path(__file__).parent / "patches" / "cfsolve-android-aarch64-api33-ndk-r30.patch"
+        if not patch_path.exists():
+            print(f"  Patch file not found: {patch_path}")
+            sys.exit(1)
+        if not run(["git", "apply", str(patch_path)], cwd=work):
+            # Try applying with --reject to see what fails.
+            run(["git", "apply", "--reject", str(patch_path)], cwd=work)
+            print("  Warning: patch did not apply cleanly")
+
     print("2. Creating wrapper crate...")
     wrapper = work / "cfsolve-full"
     wrapper.mkdir(exist_ok=True)
@@ -366,32 +380,25 @@ def main():
         if not args.target:
             print("  --ndk-abi requires --target")
             sys.exit(1)
-        ndk_home = cargo_env.get("ANDROID_NDK_HOME")
-        if not ndk_home:
+        if not cargo_env.get("ANDROID_NDK_HOME"):
             print("  ANDROID_NDK_HOME is not set")
             sys.exit(1)
-        ndk_home = Path(ndk_home)
-        prebuilt = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
-        clang = prebuilt / f"{args.target}{args.ndk_api}-clang"
-        clangxx = prebuilt / f"{args.target}{args.ndk_api}-clang++"
-        llvm_ar = prebuilt / "llvm-ar"
-        cargo_cfg_dir = wrapper / ".cargo"
-        cargo_cfg_dir.mkdir(exist_ok=True)
-        target_slug = args.target.replace("-", "_")
-        (cargo_cfg_dir / "config.toml").write_text(
-            f'[target.{args.target}]\nlinker = "{clang}"\nar = "{llvm_ar}"\n'
-        )
-        cargo_env[f"CC_{target_slug}"] = str(clang)
-        cargo_env[f"CXX_{target_slug}"] = str(clangxx)
-        cargo_env[f"AR_{target_slug}"] = str(llvm_ar)
-        # bindgen needs the target triple to avoid "Unversioned target triples" errors.
-        cargo_env["BINDGEN_EXTRA_CLANG_ARGS"] = f"--target={args.target} --sysroot={ndk_home}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-        print(f"  NDK toolchain: {prebuilt}")
+        # Use cargo-ndk for Android cross-compilation. It handles the NDK
+        # toolchain selection, sysroot, and linker configuration automatically.
+        # The Android bindgen patch (applied above) sets ANDROID_PLATFORM so
+        # btls-sys's bindgen gets the versioned target triple.
+        cargo_env["ANDROID_PLATFORM"] = f"android-{args.ndk_api}"
+        print(f"  Android ABI: {args.ndk_abi}, API: {args.ndk_api}")
+        print(f"  Using cargo-ndk for cross-compilation")
 
-    build_cmd = ["cargo", "build", "--release", "--lib"]
-    if args.target:
-        build_cmd += ["--target", args.target]
-        print(f"  Target: {args.target}")
+    if args.ndk_abi:
+        build_cmd = ["cargo", "ndk", "-t", args.ndk_abi, "-p", str(args.ndk_api), "--", "build", "--release", "--lib"]
+        print(f"  Target: {args.target} (via cargo-ndk)")
+    else:
+        build_cmd = ["cargo", "build", "--release", "--lib"]
+        if args.target:
+            build_cmd += ["--target", args.target]
+            print(f"  Target: {args.target}")
 
     result = subprocess.run(
         build_cmd,
