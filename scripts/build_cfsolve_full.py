@@ -364,6 +364,12 @@ def main():
     (wrapper / "src").mkdir(exist_ok=True)
     (wrapper / "src" / "lib.rs").write_text(LIB_RS)
     (wrapper / "src" / "ffi.rs").write_text(FFI_RS)
+    # Add a rust-toolchain.toml so the wrapper crate also uses 1.98.0
+    # (matching cfsolve's pin). This is especially important for Android
+    # builds where RUSTUP_TOOLCHAIN is not set (cargo-ndk manages the toolchain).
+    (wrapper / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "1.98.0"\nprofile = "minimal"\n'
+    )
 
     print("3. Building static library (.a)...")
     cargo_env = os.environ.copy()
@@ -371,7 +377,9 @@ def main():
     # cfsolve pins to Rust 1.98.0 via rust-toolchain.toml. That file only
     # applies to cfsolve's directory, not our wrapper crate. Set RUSTUP_TOOLCHAIN
     # so the wrapper crate also uses 1.98.0.
-    cargo_env["RUSTUP_TOOLCHAIN"] = "1.98.0"
+    # NOTE: cargo-ndk manages the toolchain itself, so don't override it for Android.
+    if not args.ndk_abi:
+        cargo_env["RUSTUP_TOOLCHAIN"] = "1.98.0"
 
     if args.ndk_abi:
         if not args.ndk_api:
