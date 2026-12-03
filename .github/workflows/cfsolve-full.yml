@@ -64,8 +64,13 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Install Rust 1.98.0 (cfsolve pins this version)
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: ${{ matrix.rust_target }}
+
       - name: Ensure rust-std for target is installed
-        run: rustup target add ${{ matrix.rust_target }}
+        run: rustup +1.98.0 target add ${{ matrix.rust_target }}
 
       - name: Install GNU cross-compiler (${{ matrix.go_style }})
         if: matrix.cross_pkgs != ''
