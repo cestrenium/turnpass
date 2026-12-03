@@ -17,6 +17,7 @@ import (
 	"strconv"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // decompressTransport wraps an http.RoundTripper and decompresses response
@@ -74,6 +75,19 @@ func (d *decompressTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	case "br":
 		reader := brotli.NewReader(bytes.NewReader(compressed))
 		decompressed, err = io.ReadAll(reader)
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(compressed))
+			return resp, nil
+		}
+
+	case "zstd":
+		reader, err := zstd.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(compressed))
+			return resp, nil
+		}
+		decompressed, err = io.ReadAll(reader)
+		reader.Close()
 		if err != nil {
 			resp.Body = io.NopCloser(bytes.NewReader(compressed))
 			return resp, nil
