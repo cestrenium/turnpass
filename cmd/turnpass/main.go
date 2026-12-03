@@ -81,7 +81,7 @@ func main() {
 		opts.TrustedRoot = pem
 	}
 
-	s := solver.New(b)
+	s := solver.NewWithProfile(b, *profileFlag)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
