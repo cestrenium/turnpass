@@ -76,12 +76,6 @@ jobs:
       - name: Ensure rust-std for target is installed
         run: rustup +1.98.0 target add ${{ matrix.rust_target }}
 
-      - name: Install cargo-ndk
-        if: matrix.ndk_abi != ''
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
-
       - name: Cache Android NDK r30
         if: matrix.ndk_abi != ''
         uses: actions/cache@v4
