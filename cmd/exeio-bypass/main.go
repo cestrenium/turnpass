@@ -85,105 +85,134 @@ func bypass(shortlinkURL, profilePath string, verbose bool) (string, error) {
 		log.Printf("  landed at: %s (status %d)", resp.FinalURL, resp.StatusCode)
 	}
 
-	// Step 2: Extract hidden fields from the entry form.
+	// Step 2: Extract hidden fields and submit the entry form.
 	if verbose {
-		log.Printf("step 2: extracting entry form fields")
+		log.Printf("step 2: submitting entry form")
 	}
 	formData := extractHiddenInputs(resp.Body)
-	if verbose {
-		log.Printf("  form data: %v", formData)
-	}
-
-	// Step 3: Submit the form to get the captcha page.
-	if verbose {
-		log.Printf("step 3: submitting entry form")
-	}
 	resp, err = fetch(client, "POST", resp.FinalURL, resp.FinalURL, formData)
 	if err != nil {
-		return "", fmt.Errorf("step 3: %w", err)
+		return "", fmt.Errorf("step 2: %w", err)
 	}
 	if verbose {
 		log.Printf("  landed at: %s (status %d)", resp.FinalURL, resp.StatusCode)
 	}
 
-	// Step 4: Extract the Turnstile sitekey.
+	// Step 3: Extract the Turnstile sitekey.
 	if verbose {
-		log.Printf("step 4: extracting Turnstile sitekey")
+		log.Printf("step 3: extracting Turnstile sitekey")
 	}
 	sitekey := extractSitekey(resp.Body)
 	if sitekey == "" {
 		os.WriteFile("/tmp/exeio-captcha-page.html", []byte(resp.Body), 0644)
-		return "", fmt.Errorf("step 4: sitekey not found (page saved to /tmp/exeio-captcha-page.html)")
+		return "", fmt.Errorf("step 3: sitekey not found")
 	}
 	if verbose {
 		log.Printf("  sitekey: %s", sitekey)
 	}
 
-	// Step 5: Solve the Turnstile using cfsolve.
+	// Step 4: Solve the Turnstile using cfsolve with blank-page mode.
+	// The blank-page mode renders the widget on a blank page at the given URL,
+	// producing a token that's valid for that URL+sitekey combination.
 	if verbose {
-		log.Printf("step 5: solving Turnstile (sitekey=%s)", sitekey)
+		log.Printf("step 4: solving Turnstile (blank-page mode, sitekey=%s)", sitekey)
 	}
-	token, err := solveTurnstile(profilePath, resp.FinalURL, sitekey, verbose)
+	token, err := solveTurnstileBlank(profilePath, resp.FinalURL, sitekey, verbose)
 	if err != nil {
-		return "", fmt.Errorf("step 5: %w", err)
+		return "", fmt.Errorf("step 4: %w", err)
 	}
 	if verbose {
 		log.Printf("  token: %d chars", len(token))
 	}
 
-	// Step 6: Submit the form again with the Turnstile token.
+	// Step 5: Submit the form with the Turnstile token.
 	if verbose {
-		log.Printf("step 6: submitting Turnstile token")
+		log.Printf("step 5: submitting Turnstile token")
 	}
-	// Re-extract the hidden fields (they may have changed) and add the token.
 	formData = extractHiddenInputs(resp.Body)
 	formData.Set("cf-turnstile-response", token)
 	resp, err = fetch(client, "POST", resp.FinalURL, resp.FinalURL, formData)
 	if err != nil {
-		return "", fmt.Errorf("step 6: %w", err)
+		return "", fmt.Errorf("step 5: %w", err)
 	}
 	if verbose {
 		log.Printf("  landed at: %s (status %d)", resp.FinalURL, resp.StatusCode)
 	}
 
-	// Step 7: Check if we got redirected to the destination.
-	finalURL := resp.FinalURL
-	if isExeygoURL(finalURL) {
-		// The page might have a meta refresh or JavaScript redirect.
-		destURL := findDestinationURL(resp.Body)
+	// Step 6: Submit the go-link form (submit-form) to get the destination.
+	goAction := extractFormAction(resp.Body, "submit-form")
+	if goAction == "" {
+		goAction = findGoAction(resp.Body)
+	}
+	if goAction != "" {
+		goAction = resolveURL(resp.FinalURL, goAction)
+		goFormData := extractHiddenInputs(resp.Body)
+		if verbose {
+			log.Printf("step 6: submitting go-link form to %s", goAction)
+		}
+		noRedirectClient := &http.Client{
+			Jar:     client.Jar,
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		goResp, err := fetch(noRedirectClient, "POST", goAction, resp.FinalURL, goFormData)
+		if err != nil {
+			return "", fmt.Errorf("step 6: %w", err)
+		}
+		if verbose {
+			log.Printf("  go response: status=%d", goResp.StatusCode)
+		}
+		if goResp.StatusCode >= 300 && goResp.StatusCode < 400 {
+			if loc := goResp.Headers.Get("Location"); loc != "" {
+				destURL := resolveURL(goAction, loc)
+				if verbose {
+					log.Printf("  redirect to: %s", destURL)
+				}
+				if !isExeygoURL(destURL) {
+					return destURL, nil
+				}
+			}
+		}
+		destURL := findDestinationURL(goResp.Body)
 		if destURL != "" {
 			return destURL, nil
 		}
-		// Check for go-link form.
-		goData := extractHiddenInputs(resp.Body)
-		if len(goData) > 0 {
-			if verbose {
-				log.Printf("step 7: submitting go-link form")
-			}
-			resp, err = fetch(client, "POST", resp.FinalURL, resp.FinalURL, goData)
-			if err != nil {
-				return "", fmt.Errorf("step 7: %w", err)
-			}
-			if verbose {
-				log.Printf("  landed at: %s (status %d)", resp.FinalURL, resp.StatusCode)
-			}
-			if !isExeygoURL(resp.FinalURL) {
-				return resp.FinalURL, nil
-			}
-			destURL = findDestinationURL(resp.Body)
-			if destURL != "" {
-				return destURL, nil
-			}
-		}
-		return "", fmt.Errorf("did not leave exeygo (final: %s)", resp.FinalURL)
 	}
-	return finalURL, nil
+
+	return resp.FinalURL, nil
+}
+
+// solveTurnstileBlank solves a Turnstile widget using cfsolve's blank-page mode.
+// This renders the widget on a blank page at the given URL, producing a token
+// that's valid for that URL+sitekey combination without needing the page's
+// session cookies.
+func solveTurnstileBlank(profilePath, pageURL, sitekey string, verbose bool) (string, error) {
+	b, err := browserprofile.Read(profilePath)
+	if err != nil {
+		return "", fmt.Errorf("load profile: %w", err)
+	}
+	absPath, _ := filepath.Abs(profilePath)
+	s := solver.NewWithProfile(b, absPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	opts := solver.Options{
+		Timeout: 120 * time.Second,
+		Sink:    verboseSink{verbose},
+	}
+	return s.SolveTurnstile(ctx, solver.Turnstile{
+		URL:    pageURL,
+		Page:   solver.PageBlank,
+		Widget: &solver.Widget{Sitekey: sitekey},
+	}, opts)
 }
 
 type httpResponse struct {
 	StatusCode int
 	Body       string
 	FinalURL   string
+	Headers    http.Header
 }
 
 func fetch(client *http.Client, method, urlStr, referer string, formData url.Values) (*httpResponse, error) {
@@ -217,6 +246,7 @@ func fetch(client *http.Client, method, urlStr, referer string, formData url.Val
 		StatusCode: resp.StatusCode,
 		Body:       string(respBody),
 		FinalURL:   resp.Request.URL.String(),
+		Headers:    resp.Header,
 	}, nil
 }
 
@@ -226,6 +256,28 @@ func extractHiddenInputs(html string) url.Values {
 		data.Set(m[1], m[2])
 	}
 	return data
+}
+
+// extractFormAction finds the action attribute of a form with the given ID.
+func extractFormAction(html, formID string) string {
+	re := regexp.MustCompile(`<form[^>]*id="` + regexp.QuoteMeta(formID) + `"[^>]*>`)
+	formTag := re.FindString(html)
+	if formTag == "" {
+		return ""
+	}
+	if m := formActionRe.FindStringSubmatch(formTag); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+// findGoAction finds any form action containing /go/.
+func findGoAction(html string) string {
+	re := regexp.MustCompile(`<form[^>]*action="([^"]*/go/[^"]*)"`)
+	if m := re.FindStringSubmatch(html); len(m) > 1 {
+		return m[1]
+	}
+	return ""
 }
 
 func extractSitekey(html string) string {
@@ -274,6 +326,28 @@ func isExeygoURL(u string) bool {
 		strings.HasSuffix(host, ".exe.io") || strings.HasSuffix(host, ".exeygo.com")
 }
 
+func resolveURL(base, ref string) string {
+	if ref == "" {
+		return base
+	}
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return ref
+	}
+	refURL, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	return baseURL.ResolveReference(refURL).String()
+}
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
 func findDestinationURL(html string) string {
 	// Look for meta refresh redirect.
 	metaRe := regexp.MustCompile(`url=([^"'>]+)`)
@@ -282,14 +356,25 @@ func findDestinationURL(html string) string {
 			return m[1]
 		}
 	}
-	// Look for any non-exeygo URL in the page.
-	urlRe := regexp.MustCompile(`https?://[^\s"'<>]+`)
-	for _, m := range urlRe.FindAllString(html, -1) {
-		if !isExeygoURL(m) && !strings.Contains(m, "cloudflare") &&
-			!strings.Contains(m, "challenges.cloudflare") &&
-			!strings.Contains(m, "turnstile") &&
-			!strings.Contains(m, "exe.io/img") {
-			return m
+	// Look for window.location redirect in JavaScript.
+	jsRe := regexp.MustCompile(`(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']`)
+	for _, m := range jsRe.FindAllStringSubmatch(html, -1) {
+		if !isExeygoURL(m[1]) && !strings.Contains(m[1], "cloudflare") {
+			return m[1]
+		}
+	}
+	// Look for any non-exeygo, non-tracking URL in an <a> tag or data attribute.
+	urlRe := regexp.MustCompile(`(?:href|data-url|data-destination)="([^"]+)"`)
+	for _, m := range urlRe.FindAllStringSubmatch(html, -1) {
+		u := m[1]
+		if !isExeygoURL(u) &&
+			!strings.Contains(u, "cloudflare") &&
+			!strings.Contains(u, "challenges.cloudflare") &&
+			!strings.Contains(u, "turnstile") &&
+			!strings.Contains(u, "exe.io/img") &&
+			!strings.Contains(u, "centratag") &&
+			u != "https://exe.io" {
+			return u
 		}
 	}
 	return ""
