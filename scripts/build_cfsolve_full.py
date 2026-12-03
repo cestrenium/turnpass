@@ -132,15 +132,19 @@ fn cstr(ptr: *const c_char) -> String {
     unsafe { std::ffi::CStr::from_ptr(ptr).to_str().unwrap_or("").to_owned() }
 }
 
-fn finish(result: Result<String, c_int>, error_code: *mut c_int) -> *const c_char {
+fn finish(result: std::thread::Result<Result<String, c_int>>, error_code: *mut c_int) -> *const c_char {
     match result {
-        Ok(json) => {
+        Ok(Ok(json)) => {
             let c_str = CString::new(json).unwrap_or_default();
             unsafe { *error_code = OK; }
             c_str.into_raw()
         }
-        Err(code) => {
+        Ok(Err(code)) => {
             unsafe { *error_code = code; }
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            unsafe { *error_code = ERR_INTERNAL; }
             std::ptr::null_mut()
         }
     }
@@ -179,12 +183,12 @@ fn solve_inner(
     // Run the solve on the tokio runtime.
     let rt = runtime();
     let result = if let Some(widget) = widget {
-        // Turnstile solve.
+        // Turnstile solve. solve_turnstile returns Result<String, Error>.
         let page_source = if blank_page { PageSource::Blank } else { PageSource::Navigate };
         let turnstile = Turnstile { url: url.clone(), page: page_source, widget: Some(widget) };
         rt.block_on(async {
             browser.solve_turnstile(turnstile, &options).await
-        })
+        }).map(Outcome::Token)
     } else {
         // Auto-detect: challenge page or Turnstile.
         rt.block_on(async {
