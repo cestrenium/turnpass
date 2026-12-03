@@ -325,12 +325,10 @@ def main():
     commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()[:12]
     print(f"  Using cfsolve commit: {commit_hash}")
 
-    # Remove cfsolve's rust-toolchain.toml so cargo uses our default toolchain.
-    for tcfile in ("rust-toolchain", "rust-toolchain.toml"):
-        p = work / tcfile
-        if p.exists():
-            p.unlink()
-            print(f"  Removed {tcfile}")
+    # NOTE: Do NOT remove rust-toolchain.toml. cfsolve pins to a specific Rust
+    # version (1.98.0) because its vendor crates (btls-sys, wreq) have APIs
+    # that match that version. Using a newer Rust version causes field
+    # visibility errors on #[non_exhaustive] structs.
 
     print("2. Creating wrapper crate...")
     wrapper = work / "cfsolve-full"
