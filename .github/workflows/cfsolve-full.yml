@@ -1,0 +1,194 @@
+name: Cfsolve Full
+
+# Builds the full cfsolve (not pruned) as a static library for turnpass
+# CGO integration. The static library includes HTTP/TLS/cookies — cfsolve
+# handles the entire solving flow internally.
+#
+# Manual dispatch only. Optionally pass a release_tag to attach the built
+# artifacts to an existing GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfsolve_commit:
+        description: 'cfsolve commit / branch / tag to build from (default: HEAD of chris124567/cfsolve)'
+        required: false
+        default: 'HEAD'
+      release_tag:
+        description: 'Optional: attach the built .a files to this existing release tag (e.g. v0.3.0). Leave empty to only upload build artifacts.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build cfsolve-full (${{ matrix.go_style }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: x86_64-unknown-linux-gnu
+            go_style: linux-amd64
+            cross_pkgs: ''
+            linker: ''
+            ndk_abi: ''
+            ndk_api: ''
+            ndk_package: ''
+          - rust_target: aarch64-unknown-linux-gnu
+            go_style: linux-arm64
+            cross_pkgs: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            ndk_abi: ''
+            ndk_api: ''
+            ndk_package: ''
+          - rust_target: aarch64-linux-android
+            go_style: android-arm64
+            cross_pkgs: ''
+            linker: ''
+            ndk_abi: arm64-v8a
+            ndk_api: '24'
+            ndk_package: 'ndk;30.0.16248370'
+    steps:
+      - name: Checkout dev branch (source code)
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Ensure rust-std for target is installed
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Install GNU cross-compiler (${{ matrix.go_style }})
+        if: matrix.cross_pkgs != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.cross_pkgs }}
+
+      - name: Set up Android SDK and NDK r30
+        if: matrix.ndk_package != ''
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ${{ matrix.ndk_package }}
+
+      - name: Set Android NDK environment
+        if: matrix.ndk_package != ''
+        run: |
+          NDK_VER="${{ matrix.ndk_package }}"
+          NDK_VER="${NDK_VER#ndk;}"
+          NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
+          echo "NDK version: $NDK_VER"
+          echo "NDK home:    $NDK_HOME"
+          test -d "$NDK_HOME"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Install cmake, binutils, and libclang
+        run: |
+          pip install cmake
+          sudo apt-get update
+          sudo apt-get install -y binutils libclang-dev
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-full-${{ matrix.rust_target }}-${{ hashFiles('scripts/build_cfsolve_full.py') }}
+          restore-keys: |
+            cargo-full-${{ matrix.rust_target }}-
+
+      - name: Resolve cfsolve commit
+        id: cfsolve
+        run: |
+          if [ -n "${{ github.event.inputs.cfsolve_commit }}" ]; then
+            echo "commit=${{ github.event.inputs.cfsolve_commit }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "commit=HEAD" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static library
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_AR: aarch64-linux-gnu-ar
+          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
+          CXX_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          python3 scripts/build_cfsolve_full.py \
+            --commit "${{ steps.cfsolve.outputs.commit }}" \
+            --target ${{ matrix.rust_target }} \
+            ${{ matrix.ndk_abi != '' && format('--ndk-abi {0} --ndk-api {1}', matrix.ndk_abi, matrix.ndk_api) || '' }} \
+            --output-dir cfsolve-vm-full
+
+      - name: Verify static library was produced
+        run: |
+          ls -lh cfsolve-vm-full/
+          test -s cfsolve-vm-full/libcfsolve_full.a
+          test -s cfsolve-vm-full/cfsolve_full.h
+          test -s cfsolve-vm-full/BUILD_INFO
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp cfsolve-vm-full/libcfsolve_full.a "dist/libcfsolve_full-${{ matrix.go_style }}.a"
+          cp cfsolve-vm-full/cfsolve_full.h   "dist/cfsolve_full.h"
+          cp cfsolve-vm-full/BUILD_INFO        "dist/BUILD_INFO-${{ matrix.go_style }}"
+          tar -czf "dist/cfsolve-full-${{ matrix.go_style }}.tar.gz" \
+            -C cfsolve-vm-full libcfsolve_full.a cfsolve_full.h BUILD_INFO
+          (cd dist && sha256sum libcfsolve_full-${{ matrix.go_style }}.a \
+                                 cfsolve-full-${{ matrix.go_style }}.tar.gz \
+                > checksums-${{ matrix.go_style }}.txt)
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsolve-full-${{ matrix.go_style }}
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Attach to release
+    needs: build
+    if: github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Consolidate checksums
+        run: |
+          cat dist/checksums-*.txt > dist/checksums-cfsolve-full.txt
+          rm -f dist/checksums-*.txt
+          ls -lh dist/
+
+      - name: Attach static library to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          files: |
+            dist/libcfsolve_full-linux-amd64.a
+            dist/libcfsolve_full-linux-arm64.a
+            dist/libcfsolve_full-android-arm64.a
+            dist/cfsolve_full.h
+            dist/BUILD_INFO-linux-amd64
+            dist/BUILD_INFO-linux-arm64
+            dist/BUILD_INFO-android-arm64
+            dist/cfsolve-full-linux-amd64.tar.gz
+            dist/cfsolve-full-linux-arm64.tar.gz
+            dist/cfsolve-full-android-arm64.tar.gz
+            dist/checksums-cfsolve-full.txt
